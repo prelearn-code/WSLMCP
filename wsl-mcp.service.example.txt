@@ -1,0 +1,13 @@
+[Unit]
+Description=WSL Ubuntu MCP Server (Streamable HTTP)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/wsl-ubuntu-mcp
+ExecStart=%h/wsl-ubuntu-mcp/.venv/bin/python %h/wsl-ubuntu-mcp/server.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

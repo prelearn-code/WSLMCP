@@ -1,0 +1,42 @@
+{
+  "allowed_dirs": [
+    "~/projects"
+  ],
+  "host": "127.0.0.1",
+  "port": 8766,
+  "secret_path": "auto",
+  "allowed_hosts": [],
+  "allow_write_files": false,
+  "command_mode": "allowlist",
+  "allowed_commands": [
+    "ls",
+    "pwd",
+    "whoami",
+    "uname",
+    "uptime",
+    "df",
+    "du",
+    "free",
+    "ps",
+    "head",
+    "tail",
+    "wc",
+    "cat",
+    "find",
+    "rg",
+    "grep",
+    "which",
+    "git",
+    "python3",
+    "pip",
+    "uv",
+    "node",
+    "npm",
+    "docker",
+    "systemctl",
+    "journalctl"
+  ],
+  "max_file_size_mb": 10,
+  "max_output_chars": 24000,
+  "command_timeout_sec": 30
+}
