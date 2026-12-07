@@ -38,5 +38,8 @@
   ],
   "max_file_size_mb": 10,
   "max_output_chars": 24000,
-  "command_timeout_sec": 30
+  "command_timeout_sec": 30,
+  "default_sync_wait_sec": 15,
+  "max_job_runtime_sec": 1800,
+  "max_concurrent_jobs": 5
 }
