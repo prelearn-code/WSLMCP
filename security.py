@@ -9,6 +9,9 @@ import json
 import os
 import secrets
 import shlex
+import signal
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +76,21 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "default_sync_wait_sec": 15,
     "max_job_runtime_sec": 1800,
     "max_concurrent_jobs": 5,
+    "max_agent_runtime_sec": 7200,
+    "max_concurrent_agents": 3,
+    "agy_quota_warn_pct": 15,
+    "search_timeout_sec": 12,
+    "agent_binaries": {},
+    "notify": {
+        "enabled": False,
+        "provider": "telegram",
+        "url": "",
+        "telegram_bot_token": "",
+        "telegram_chat_id": "",
+        "min_job_duration_sec": 30,
+        "min_agent_duration_sec": 0,
+        "notify_on_stop": False,
+    },
     "excluded_dirs": [
         ".git",
         ".svn",
@@ -87,6 +105,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
         ".agent_tasks",
         ".jobs",
         ".sessions",
+        "build",
+        ".dsh-build",
+        "target",
+        "dist",
+        "prefix",
+        "upstream",
+        ".cache",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
     ],
     "excluded_file_patterns": [
         ".env",
@@ -127,6 +155,7 @@ RUNTIME_CONFIG: dict[str, Any] = {}
 ALLOWED_ROOTS: list[Path] = []
 EXCLUDED_DIRS_LOWER: set[str] = set()
 EXCLUDED_FILE_PATTERNS: list[str] = []
+PROTECTED_CONFIG_PATHS: set[Path] = {(BASE_DIR / "config.json").resolve()}
 
 
 def load_config(config_path: Path) -> dict[str, Any]:
@@ -139,6 +168,17 @@ def load_config(config_path: Path) -> dict[str, Any]:
         user_cfg = json.load(f)
 
     cfg = {**DEFAULT_CONFIG, **user_cfg}
+
+    # 合并嵌套配置块（notify / agent_binaries）
+    merged_notify = dict(DEFAULT_CONFIG["notify"])
+    if isinstance(user_cfg.get("notify"), dict):
+        merged_notify.update(user_cfg["notify"])
+    cfg["notify"] = merged_notify
+
+    merged_bins = dict(DEFAULT_CONFIG["agent_binaries"])
+    if isinstance(user_cfg.get("agent_binaries"), dict):
+        merged_bins.update(user_cfg["agent_binaries"])
+    cfg["agent_binaries"] = merged_bins
 
     # 合并 excluded_dirs，确保内部运行目录始终被排除
     merged_excluded = list(DEFAULT_CONFIG["excluded_dirs"])
@@ -169,6 +209,9 @@ def load_config(config_path: Path) -> dict[str, Any]:
     EXCLUDED_DIRS_LOWER.clear()
     EXCLUDED_DIRS_LOWER.update(d.lower() for d in cfg.get("excluded_dirs", []))
     EXCLUDED_FILE_PATTERNS[:] = list(cfg.get("excluded_file_patterns", []))
+    PROTECTED_CONFIG_PATHS.clear()
+    PROTECTED_CONFIG_PATHS.add((BASE_DIR / "config.json").resolve())
+    PROTECTED_CONFIG_PATHS.add(config_path.resolve())
     return cfg
 
 
@@ -180,6 +223,8 @@ def is_excluded_name(name: str, is_dir: bool) -> bool:
 
 
 def is_path_allowed(resolved: Path, must_exist: bool = True) -> bool:
+    if resolved in PROTECTED_CONFIG_PATHS:
+        return False
     resolved_str = str(resolved).lower()
     for sensitive in ("/.ssh", "/.gnupg", "/.aws", "/etc/shadow"):
         if sensitive in resolved_str:
@@ -228,7 +273,25 @@ def resolve_work_dir(cwd: str) -> Path:
     return work_dir
 
 
-def validate_command(command: str) -> tuple[str, list[str] | str]:
+def _arg_references_protected_config(arg: str, work_dir: Path | None = None) -> bool:
+    raw = (arg or "").strip().strip("'\"")
+    if not raw or "config.json" not in raw.lower():
+        return False
+    if "wlsdesk/config.json" in raw.lower():
+        return True
+    try:
+        expanded = Path(os.path.expandvars(raw)).expanduser()
+        if not expanded.is_absolute() and work_dir is not None:
+            expanded = work_dir / expanded
+        resolved = expanded.resolve()
+        if resolved in PROTECTED_CONFIG_PATHS:
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def validate_command(command: str, work_dir: Path | None = None) -> tuple[str, list[str] | str]:
     """校验命令安全性，返回 (mode, argv_or_cmd_str)。"""
     if not command or not command.strip():
         raise ValueError("command 不能为空。")
@@ -256,6 +319,8 @@ def validate_command(command: str) -> tuple[str, list[str] | str]:
             arg_low = arg.lower()
             if any(s in arg_low for s in ("/.ssh", "/etc/shadow", "id_rsa", "id_ed25519", ".env")):
                 raise PermissionError(f"拒绝执行：参数 '{arg}' 涉及敏感路径或密钥文件。")
+            if _arg_references_protected_config(arg, work_dir=work_dir):
+                raise PermissionError(f"拒绝执行：参数 '{arg}' 涉及受保护的服务配置文件。")
         return "allowlist", argv
 
     if mode == "denylist":
@@ -263,6 +328,8 @@ def validate_command(command: str) -> tuple[str, list[str] | str]:
         for pat in DANGEROUS_DENY_PATTERNS:
             if pat in cmd_low:
                 raise PermissionError(f"命令命中高危拦截规则: '{pat}'")
+        if "wlsdesk/config.json" in cmd_low:
+            raise PermissionError("拒绝执行：命令涉及受保护的服务配置文件。")
         return "denylist", cmd_str
 
     raise ValueError(f"不支持的 command_mode: {mode}（仅支持 allowlist 或 denylist）")
@@ -327,11 +394,79 @@ def bytes_sha256_short(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()[:12]
 
 
+def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
+    """原子写入 JSON 文件，避免并发读取或中途崩溃导致文件损坏。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as tf:
+            tf.write(raw)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def format_duration(seconds: float | int | None) -> str:
+    if seconds is None:
+        return "-"
+    try:
+        total = max(0.0, float(seconds))
+    except (TypeError, ValueError):
+        return "-"
+    if total < 60:
+        return f"{total:.1f}s"
+    mins, secs = divmod(int(round(total)), 60)
+    if mins < 60:
+        return f"{mins}m {secs}s"
+    hours, mins = divmod(mins, 60)
+    return f"{hours}h {mins}m {secs}s"
+
+
 def pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    # Linux 下排除已退出但尚未 wait 的僵尸进程 (Z)
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def kill_process_group(pgid: int, grace_sec: float = 2.0) -> None:
+    """优雅终止整个进程组（SIGTERM -> 宽限期 -> SIGKILL）。"""
+    if pgid <= 0:
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        return
+
+    deadline = time.monotonic() + max(0.2, grace_sec)
+    while time.monotonic() < deadline:
+        if not pid_alive(pgid):
+            return
+        time.sleep(0.1)
+
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass

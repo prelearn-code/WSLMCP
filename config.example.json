@@ -40,6 +40,20 @@
   "max_output_chars": 24000,
   "command_timeout_sec": 30,
   "default_sync_wait_sec": 15,
-  "max_job_runtime_sec": 1800,
-  "max_concurrent_jobs": 5
+  "max_job_runtime_sec": 7200,
+  "max_concurrent_jobs": 5,
+  "max_agent_runtime_sec": 7200,
+  "max_concurrent_agents": 3,
+  "search_timeout_sec": 12,
+  "agent_binaries": {},
+  "notify": {
+    "enabled": false,
+    "provider": "telegram",
+    "url": "",
+    "telegram_bot_token": "",
+    "telegram_chat_id": "",
+    "min_job_duration_sec": 30,
+    "min_agent_duration_sec": 0,
+    "notify_on_stop": false
+  }
 }

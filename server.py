@@ -21,12 +21,17 @@ if _THIS_DIR not in sys.path:
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
 
 import agents
 import files
 import handoff
 import jobs
 import security
+
+_RO_ANNOTATIONS = ToolAnnotations(read_only_hint=True, destructive_hint=False)
+_WRITE_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=False)
+_EXEC_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=True)
 
 mcp = MCPServer(
     name="WslDesk",
@@ -42,7 +47,8 @@ mcp = MCPServer(
         "查看环境用 get_system_status，查找/读取文件用 list_directory / search_files / search_content / read_file；"
         "局部修改代码优先用 edit_file（可传 read_file 返回的 sha256 防覆盖），整文件写入用 write_file；"
         "run_command 超过 sync_wait_sec 未结束时会自动转后台并返回 job_id，后续用 observe_job 增量读取或 stop_job 终止；"
-        "如需委派本地 agy 或 codex 执行复杂任务或续聊，请先调用 get_agent_info，再用 start_agent_task 启动并配合 get_agent_task(wait_sec=20) 观察；"
+        "如需委派本地 agy 或 codex 执行复杂任务或续聊，请先调用 get_agent_info（或 get_agent_usage 查看 agy 配额、list_agy_conversations 查本地历史对话），"
+        "再用 start_agent_task 启动并配合 get_agent_task(wait_sec=20) 观察；"
         "跨对话续接进度可使用 save_handoff / load_handoff。"
     ),
 )
@@ -52,7 +58,7 @@ mcp = MCPServer(
 # 系统状态
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def get_system_status() -> str:
     """获取 WSL Ubuntu 的系统信息、运行时间、内存与磁盘使用情况，以及 Docker 状态（如已安装）。"""
     sections = [
@@ -86,43 +92,43 @@ def get_system_status() -> str:
 # 白名单目录与文件操作
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def list_allowed_roots() -> str:
     """列出当前允许访问的 WSL Ubuntu 白名单目录及权限配置。"""
     return files.list_allowed_roots()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def list_directory(path: str = "", max_depth: int = 2, max_entries: int = 100) -> str:
     """列出白名单目录中的文件和子目录。path 留空时列出所有白名单根目录。"""
     return files.list_directory(path=path, max_depth=max_depth, max_entries=max_entries)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def search_files(query: str, root: str = "", max_results: int = 50) -> str:
-    """按文件名关键词或通配符（如 *.py、docker*）在白名单目录内搜索文件。"""
+    """按文件名关键词或通配符（如 *.py、docker*，仅匹配文件名不含目录名）在白名单目录内搜索文件。"""
     return files.search_files(query=query, root=root, max_results=max_results)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def search_content(keyword: str, root: str = "", max_results: int = 25) -> str:
     """在白名单目录的文本与代码文件中全文搜索关键词（自动跳过敏感文件）。"""
     return files.search_content(keyword=keyword, root=root, max_results=max_results)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def read_file(path: str, start_line: int = 1, max_lines: int = 200) -> str:
     """读取白名单内的文本/代码/配置文件，支持按行号分页，并返回可用于 edit_file 校验的 sha256 指纹。"""
     return files.read_file(path=path, start_line=start_line, max_lines=max_lines)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_ANNOTATIONS)
 def write_file(path: str, content: str, mode: str = "overwrite") -> str:
     """向白名单内的文件写入内容（mode 支持 overwrite 或 append）。受 config.json 中 allow_write_files 控制。"""
     return files.write_file(path=path, content=content, mode=mode)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_ANNOTATIONS)
 def edit_file(path: str, old_text: str, new_text: str, expected_sha256: str = "") -> str:
     """精确局部替换白名单内的文本文件：要求 old_text 在文件中唯一命中，可选传入 expected_sha256 防止并发覆盖，成功后返回 unified diff。"""
     return files.edit_file(path=path, old_text=old_text, new_text=new_text, expected_sha256=expected_sha256)
@@ -132,7 +138,7 @@ def edit_file(path: str, old_text: str, new_text: str, expected_sha256: str = ""
 # 受控命令与原生异步长任务 Job
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(annotations=_EXEC_ANNOTATIONS)
 def run_command(
     command: str,
     cwd: str = "",
@@ -155,7 +161,7 @@ def run_command(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def observe_job(
     job_id: str,
     wait_sec: int = 20,
@@ -173,13 +179,13 @@ def observe_job(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def list_jobs(limit: int = 20, status: str = "all") -> str:
     """列出最近的普通命令 Job（按时间倒序）。status 可选 all / running / done / failed / stopped / timed_out。"""
     return jobs.list_jobs(limit=limit, status=status)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_EXEC_ANNOTATIONS)
 def stop_job(job_id: str) -> str:
     """按进程组终止正在运行的普通命令后台 Job 及其子进程树。"""
     return jobs.stop_job(job_id=job_id)
@@ -189,13 +195,25 @@ def stop_job(job_id: str) -> str:
 # 本地 Agent (agy / codex) 后台任务管理
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def get_agent_info() -> str:
     """查看本机可用的 CLI Agent（agy / codex）、可用模型、默认配置以及白名单工作目录。"""
     return agents.get_agent_info()
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
+def get_agent_usage() -> str:
+    """查看本机 agy 账号配额余量（每周 / 5 小时剩余百分比与重置时间，无需启动对话）。"""
+    return agents.get_agent_usage()
+
+
+@mcp.tool(annotations=_RO_ANNOTATIONS)
+def list_agy_conversations(limit: int = 20, sort: str = "recent") -> str:
+    """列出本机 agy 已保存的历史对话（sort 支持 recent / oldest / size），可直接传 session_id 给 start_agent_task 续聊。"""
+    return agents.list_agy_conversations(limit=limit, sort=sort)
+
+
+@mcp.tool(annotations=_EXEC_ANNOTATIONS)
 def start_agent_task(
     agent: str,
     prompt: str,
@@ -205,8 +223,19 @@ def start_agent_task(
     effort: str = "",
     mode: str = "auto",
     add_dirs: list[str] | None = None,
+    max_runtime_sec: int | None = None,
+    sandbox: bool = False,
+    disable_slash_commands: bool = False,
+    json_schema: str = "",
 ) -> str:
-    """在后台异步启动本地 agy 或 codex Agent 执行任务，并立即返回 task_id。"""
+    """在后台异步启动本地 agy 或 codex Agent 执行任务，并立即返回 task_id。
+
+    对于 agy，会自动启用 stream-json 实时进度输出及软超时 --print-timeout（预留收尾缓冲保留部分输出），
+    并在返回中附带当前配额概况与低配额预警；可选传入：
+    - sandbox=True 启用终端沙箱
+    - disable_slash_commands=True 防止 prompt 中斜杠文本被误展开
+    - json_schema 强制最终结果符合指定 JSON Schema（内联 JSON 对象字符串或白名单内 schema 文件路径）
+    """
     return agents.start_agent_task(
         agent=agent,
         prompt=prompt,
@@ -216,22 +245,26 @@ def start_agent_task(
         effort=effort,
         mode=mode,
         add_dirs=add_dirs,
+        max_runtime_sec=max_runtime_sec,
+        sandbox=sandbox,
+        disable_slash_commands=disable_slash_commands,
+        json_schema=json_schema,
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def get_agent_task(task_id: str, tail_lines: int = 80, wait_sec: int = 0) -> str:
     """查询后台 Agent 任务的最新状态、可续聊 session_id、最终答复及日志输出。支持设置 wait_sec（0-25 秒）有界等待以减少空轮询。"""
     return agents.get_agent_task(task_id=task_id, tail_lines=tail_lines, wait_sec=wait_sec)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def list_agent_tasks(limit: int = 20) -> str:
     """列出最近的本地 Agent 后台任务及其 session_id（按时间倒序）。"""
     return agents.list_agent_tasks(limit=limit)
 
 
-@mcp.tool()
+@mcp.tool(annotations=_EXEC_ANNOTATIONS)
 def stop_agent_task(task_id: str) -> str:
     """终止正在运行的本地 Agent 后台任务。"""
     return agents.stop_agent_task(task_id=task_id)
@@ -241,7 +274,7 @@ def stop_agent_task(task_id: str) -> str:
 # 轻量级跨对话任务交接
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(annotations=_WRITE_ANNOTATIONS)
 def save_handoff(
     project: str,
     summary: str,
@@ -261,7 +294,7 @@ def save_handoff(
     )
 
 
-@mcp.tool()
+@mcp.tool(annotations=_RO_ANNOTATIONS)
 def load_handoff(project: str = "") -> str:
     """读取指定项目的交接上下文并自动刷新关联 Job / Agent 任务的实时状态；project 留空时列出全部已保存交接。"""
     return handoff.load_handoff(project=project)
@@ -305,16 +338,28 @@ def main() -> None:
     else:
         transport_security = TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
+    notify_cfg = cfg.get("notify") or {}
+    notify_status = (
+        f"已开启 ({notify_cfg.get('provider', 'telegram')})"
+        if notify_cfg.get("enabled")
+        else "未开启"
+    )
     print("=" * 68)
     print("  WSL Ubuntu 本地控制 MCP 服务端已启动 (Streamable HTTP / Stateless)")
     print("=" * 68)
     print(f"  本地地址:   http://{host}:{port}{mcp_path}")
+    print(f"  允许 Host:  {', '.join(allowed_hosts) if allowed_hosts else '(未限制)'}")
     print(f"  白名单目录: {', '.join(str(r) for r in security.ALLOWED_ROOTS)}")
     print(f"  命令模式:   {cfg.get('command_mode')} | 允许写文件: {cfg.get('allow_write_files')}")
     print(
         f"  Job 配置:   同步等待={cfg.get('default_sync_wait_sec')}s | "
         f"最长运行={cfg.get('max_job_runtime_sec')}s | 最大并发={cfg.get('max_concurrent_jobs')}"
     )
+    print(
+        f"  Agent 配置: 最长运行={cfg.get('max_agent_runtime_sec')}s | "
+        f"最大并发={cfg.get('max_concurrent_agents')}"
+    )
+    print(f"  完成通知:   {notify_status}")
     print("=" * 68)
 
     mcp.run(

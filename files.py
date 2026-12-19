@@ -5,10 +5,31 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import os
+import shutil
+import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import security
+
+
+def _rg_binary() -> str | None:
+    return shutil.which("rg")
+
+
+def _rg_exclude_args() -> list[str]:
+    args: list[str] = []
+    for d in sorted(security.EXCLUDED_DIRS_LOWER):
+        args += ["--glob", f"!{d}/**"]
+    for pat in security.EXCLUDED_FILE_PATTERNS:
+        args += ["--glob", f"!{pat}"]
+    return args
+
+
+def _search_timeout() -> float:
+    return max(3.0, min(float(security.RUNTIME_CONFIG.get("search_timeout_sec", 12)), 30.0))
 
 
 def list_allowed_roots() -> str:
@@ -76,25 +97,113 @@ def search_files(query: str, root: str = "", max_results: int = 50) -> str:
         raise ValueError("query 不能为空。")
     max_results = max(1, min(max_results, 100))
     roots = security.select_roots(root)
-    q_lower = query.strip().lower()
+    q_clean = query.strip()
+    q_lower = q_clean.lower()
     use_glob = any(ch in q_lower for ch in ("*", "?", "["))
-
+    timeout_sec = _search_timeout()
+    deadline = time.monotonic() + timeout_sec
+    timed_out = False
     matches: list[str] = []
-    for fpath in security.iter_safe_files(roots):
-        name_lower = fpath.name.lower()
-        if fnmatch.fnmatch(name_lower, q_lower) if use_glob else (q_lower in name_lower):
+    seen: set[Path] = set()
+
+    rg_bin = _rg_binary()
+    if rg_bin and roots:
+        iglob_pat = q_clean if use_glob else f"*{q_clean}*"
+        cmd = [
+            rg_bin,
+            "--files",
+            "--hidden",
+            "--no-ignore",
+            "--color",
+            "never",
+            *_rg_exclude_args(),
+            "--iglob",
+            iglob_pat,
+            "--",
+            *(str(r) for r in roots),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        killed_flag = {"hit": False}
+
+        def _on_timeout() -> None:
+            killed_flag["hit"] = True
             try:
-                st = fpath.stat()
-                meta = f"{security.format_size(st.st_size)} | {security.format_mtime(st.st_mtime)}"
+                proc.kill()
             except OSError:
-                meta = ""
-            matches.append(f"- {fpath} ({meta})")
-            if len(matches) >= max_results:
+                pass
+
+        timer = threading.Timer(timeout_sec, _on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                raw_path = line.strip()
+                if not raw_path:
+                    continue
+                try:
+                    resolved = Path(raw_path).resolve()
+                except OSError:
+                    continue
+                if resolved in seen or not security.is_path_allowed(resolved):
+                    continue
+                name_lower = resolved.name.lower()
+                if not (fnmatch.fnmatch(name_lower, q_lower) if use_glob else (q_lower in name_lower)):
+                    continue
+                seen.add(resolved)
+                try:
+                    st = resolved.stat()
+                    meta = f"{security.format_size(st.st_size)} | {security.format_mtime(st.st_mtime)}"
+                except OSError:
+                    meta = ""
+                matches.append(f"- {resolved} ({meta})")
+                if len(matches) >= max_results:
+                    break
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            timed_out = killed_flag["hit"]
+    else:
+        for fpath in security.iter_safe_files(roots):
+            if time.monotonic() > deadline:
+                timed_out = True
                 break
+            name_lower = fpath.name.lower()
+            if fnmatch.fnmatch(name_lower, q_lower) if use_glob else (q_lower in name_lower):
+                try:
+                    st = fpath.stat()
+                    meta = f"{security.format_size(st.st_size)} | {security.format_mtime(st.st_mtime)}"
+                except OSError:
+                    meta = ""
+                matches.append(f"- {fpath} ({meta})")
+                if len(matches) >= max_results:
+                    break
 
     if not matches:
+        if timed_out:
+            return f"搜索 '{query}' 超过 {int(timeout_sec)}s 时间预算且尚未命中，请指定更具体的 root 子目录后重试。"
         return f"未找到匹配 '{query}' 的文件。"
-    return security.truncate(f"共找到 {len(matches)} 个匹配文件：\n" + "\n".join(matches))
+    suffix = (
+        f"\n\n... [搜索达到 {int(timeout_sec)}s 时间预算，已返回部分结果，建议指定更具体的 root 目录]"
+        if timed_out
+        else ""
+    )
+    return security.truncate(f"共找到 {len(matches)} 个匹配文件：\n" + "\n".join(matches) + suffix)
 
 
 def search_content(keyword: str, root: str = "", max_results: int = 25) -> str:
@@ -102,12 +211,111 @@ def search_content(keyword: str, root: str = "", max_results: int = 25) -> str:
         raise ValueError("keyword 不能为空。")
     max_results = max(1, min(max_results, 50))
     roots = security.select_roots(root)
-    kw_lower = keyword.strip().lower()
-    max_bytes = int(security.RUNTIME_CONFIG.get("max_file_size_mb", 10)) * 1024 * 1024
+    kw_clean = keyword.strip()
+    kw_lower = kw_clean.lower()
+    max_mb = max(1, int(security.RUNTIME_CONFIG.get("max_file_size_mb", 10)))
+    max_bytes = max_mb * 1024 * 1024
+    timeout_sec = _search_timeout()
+    deadline = time.monotonic() + timeout_sec
+    timed_out = False
+
+    rg_bin = _rg_binary()
+    if rg_bin and roots:
+        cmd = [
+            rg_bin,
+            "--fixed-strings",
+            "--ignore-case",
+            "--line-number",
+            "--no-heading",
+            "--with-filename",
+            "--null",
+            "--color",
+            "never",
+            "--hidden",
+            "--no-ignore",
+            "--max-count",
+            "3",
+            "--max-filesize",
+            f"{max_mb}M",
+            *_rg_exclude_args(),
+            "--",
+            kw_clean,
+            *(str(r) for r in roots),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        killed_flag = {"hit": False}
+
+        def _on_timeout() -> None:
+            killed_flag["hit"] = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(timeout_sec, _on_timeout)
+        timer.daemon = True
+        timer.start()
+
+        grouped: dict[Path, list[str]] = {}
+        try:
+            assert proc.stdout is not None
+            for raw_line in proc.stdout:
+                if "\x00" not in raw_line:
+                    continue
+                path_part, rest = raw_line.split("\x00", 1)
+                if ":" not in rest:
+                    continue
+                line_no, content = rest.split(":", 1)
+                try:
+                    resolved = Path(path_part).resolve()
+                except OSError:
+                    continue
+                if resolved not in grouped:
+                    if len(grouped) >= max_results:
+                        break
+                    if not security.is_path_allowed(resolved):
+                        continue
+                    grouped[resolved] = []
+                if len(grouped[resolved]) < 3:
+                    grouped[resolved].append(f"  L{line_no}: {content.strip()[:220]}")
+        finally:
+            timer.cancel()
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+            timed_out = killed_flag["hit"]
+
+        if not grouped:
+            if timed_out:
+                return f"搜索内容 '{keyword}' 超过 {int(timeout_sec)}s 时间预算且尚未命中，请指定更具体的 root 子目录后重试。"
+            return f"未找到包含 '{keyword}' 的内容。"
+        blocks = [f"文件: {fp}\n" + "\n".join(hits) for fp, hits in grouped.items()]
+        suffix = (
+            f"\n\n... [搜索达到 {int(timeout_sec)}s 时间预算，已返回部分结果，建议指定更具体的 root 目录]"
+            if timed_out
+            else ""
+        )
+        return security.truncate(f"命中 {len(blocks)} 个文件（rg 加速）：\n\n" + "\n\n".join(blocks) + suffix)
 
     results: list[str] = []
     scanned = 0
     for fpath in security.iter_safe_files(roots):
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
         try:
             if fpath.stat().st_size > max_bytes:
                 continue
@@ -130,8 +338,11 @@ def search_content(keyword: str, root: str = "", max_results: int = 25) -> str:
                 break
 
     if not results:
+        if timed_out:
+            return f"已扫描 {scanned} 个文本文件后达到 {int(timeout_sec)}s 超时，未找到 '{keyword}'。"
         return f"已扫描 {scanned} 个文本文件，未找到包含 '{keyword}' 的内容。"
-    return security.truncate(f"已扫描 {scanned} 个文本文件，命中 {len(results)} 个：\n\n" + "\n\n".join(results))
+    suffix = f"\n\n... [已达到 {int(timeout_sec)}s 超时预算，返回部分结果]" if timed_out else ""
+    return security.truncate(f"已扫描 {scanned} 个文本文件，命中 {len(results)} 个：\n\n" + "\n\n".join(results) + suffix)
 
 
 def read_file(path: str, start_line: int = 1, max_lines: int = 200) -> str:

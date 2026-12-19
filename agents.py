@@ -1,12 +1,12 @@
-"""本地 CLI Agent (agy / codex) 后台任务管理，支持有界等待与进程组终止。"""
+"""本地 CLI Agent (agy / codex) 后台任务管理（含 Watcher、进度观测、进程组清理与完成通知）。"""
 
 from __future__ import annotations
 
 import datetime
 import json
 import os
+import re
 import secrets
-import signal
 import shutil
 import subprocess
 import threading
@@ -14,11 +14,22 @@ import time
 from pathlib import Path
 from typing import Any
 
+import notify
 import security
 
 AGENT_TASKS_DIR = security.BASE_DIR / ".agent_tasks"
 AGENT_PROCS: dict[str, subprocess.Popen[Any]] = {}
+AGENT_TIMERS: dict[str, threading.Timer] = {}
+AGENT_EVENTS: dict[str, threading.Event] = {}
+AGENT_START_MONO: dict[str, float] = {}
+AGENT_FORCED_STATUS: dict[str, str] = {}
 AGENT_LOCK = threading.Lock()
+
+AGY_INLINE_PROMPT_LIMIT_BYTES = 60_000
+AGY_INLINE_SCHEMA_LIMIT_BYTES = 32_000
+AGY_QUOTA_CACHE_TTL_SEC = 120.0
+_AGY_QUOTA_CACHE: dict[str, Any] = {"ts": 0.0, "groups": []}
+_AGY_QUOTA_LOCK = threading.Lock()
 
 AGY_MODE_FLAGS: dict[str, list[str]] = {
     "readonly": ["--mode", "plan"],
@@ -31,6 +42,21 @@ CODEX_MODE_FLAGS: dict[str, list[str]] = {
     "edit": ["-s", "workspace-write", "--approve-for-me"],
     "auto": ["--dangerously-bypass-approvals-and-sandbox"],
 }
+
+
+def _now_str() -> str:
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_created_duration(meta: dict[str, Any]) -> float | None:
+    created = str(meta.get("created_at") or "").strip()
+    if not created:
+        return None
+    try:
+        dt = datetime.datetime.strptime(created, "%Y-%m-%d %H:%M:%S")
+        return max(0.0, (datetime.datetime.now() - dt).total_seconds())
+    except ValueError:
+        return None
 
 
 def _resolve_agent_dir(raw_path: str) -> Path:
@@ -56,18 +82,57 @@ def _resolve_agent_dir(raw_path: str) -> Path:
     return resolved
 
 
+def _semver_key(name: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", name)
+    return tuple(int(n) for n in nums) if nums else (0,)
+
+
+def _find_nvm_binary(agent: str) -> str | None:
+    nvm_base = Path.home() / ".nvm" / "versions" / "node"
+    if not nvm_base.is_dir():
+        return None
+    candidates: list[tuple[tuple[int, ...], Path]] = []
+    for node_dir in nvm_base.iterdir():
+        if not node_dir.is_dir():
+            continue
+        bin_file = node_dir / "bin" / agent
+        if bin_file.is_file() and os.access(bin_file, os.X_OK):
+            candidates.append((_semver_key(node_dir.name), bin_file))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return str(candidates[0][1])
+
+
 def _find_agent_binary(agent: str) -> str:
-    fallbacks = {
-        "agy": ["/home/zsw/.local/bin/agy"],
-        "codex": ["/home/zsw/.nvm/versions/node/v22.23.2/bin/codex"],
-    }
+    # 1. config.json 显式配置优先
+    configured_map = security.RUNTIME_CONFIG.get("agent_binaries") or {}
+    configured = str(configured_map.get(agent, "")).strip() if isinstance(configured_map, dict) else ""
+    if configured:
+        cand = Path(os.path.expandvars(configured)).expanduser()
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+
+    # 2. PATH 中的 Linux 原生可执行文件优先（跳过 WSL 混入的 /mnt/c/...）
     found = shutil.which(agent)
+    if found and not found.startswith("/mnt/"):
+        return found
+
+    # 3. 本机常见路径 / 动态扫描 nvm 最新版本
+    if agent == "codex":
+        nvm_bin = _find_nvm_binary("codex")
+        if nvm_bin:
+            return nvm_bin
+    elif agent == "agy":
+        for cand in (Path.home() / ".local" / "bin" / "agy", Path("/home/zsw/.local/bin/agy")):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+
+    # 4. 兜底回退 PATH（含 /mnt/）
     if found:
         return found
-    for cand in fallbacks.get(agent, []):
-        if Path(cand).is_file() and os.access(cand, os.X_OK):
-            return cand
-    raise FileNotFoundError(f"未找到本地可执行文件 '{agent}'，请检查 PATH 或服务环境变量。")
+
+    raise FileNotFoundError(f"未找到本地可执行文件 '{agent}'，请检查 PATH、nvm 或 config.json 的 agent_binaries。")
 
 
 def _read_codex_default_model() -> tuple[str, str]:
@@ -106,21 +171,244 @@ def _read_agy_models() -> tuple[str, list[str]]:
     models: list[str] = []
     try:
         agy_bin = _find_agent_binary("agy")
-        res = subprocess.run([agy_bin, "models"], capture_output=True, text=True, timeout=15)
-        if res.returncode == 0:
-            for line in res.stdout.splitlines():
-                clean = line.strip()
-                if clean and not clean.startswith(("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "Fetching")):
-                    models.append(clean)
+        res = subprocess.run(
+            [agy_bin, "--output-format", "json", "models"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                payload = json.loads(res.stdout.strip())
+                items = ((payload.get("command") or {}).get("data") or {}).get("models") or []
+                for item in items:
+                    if isinstance(item, dict) and item.get("id"):
+                        mid = str(item["id"]).strip()
+                        label = str(item.get("label") or "").strip()
+                        models.append(f"{mid} ({label})" if label and label != mid else mid)
+            except json.JSONDecodeError:
+                pass
+
+        if not models:
+            res_txt = subprocess.run([agy_bin, "models"], capture_output=True, text=True, timeout=15)
+            if res_txt.returncode == 0:
+                for line in res_txt.stdout.splitlines():
+                    clean = line.strip()
+                    if clean and not clean.startswith(
+                        ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "Fetching")
+                    ):
+                        models.append(clean)
     except Exception:
         pass
     return default_model, models
+
+
+def _fetch_agy_quota_groups(timeout_sec: float = 15.0, use_cache: bool = False) -> list[dict[str, Any]]:
+    now = time.monotonic()
+    if use_cache:
+        with _AGY_QUOTA_LOCK:
+            cached = _AGY_QUOTA_CACHE.get("groups")
+            ts = float(_AGY_QUOTA_CACHE.get("ts") or 0.0)
+            if cached and (now - ts) < AGY_QUOTA_CACHE_TTL_SEC:
+                return list(cached)
+
+    agy_bin = _find_agent_binary("agy")
+    res = subprocess.run(
+        [agy_bin, "usage", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+    )
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(f"查询 agy 配额失败 (rc={res.returncode}): {err or '(无输出)'}")
+
+    raw = (res.stdout or "").strip()
+    if not raw:
+        raise RuntimeError("agy usage 未返回内容。")
+
+    payload = json.loads(raw)
+    groups = ((payload.get("command") or {}).get("data") or {}).get("groups") or []
+    valid_groups = [g for g in groups if isinstance(g, dict)]
+    with _AGY_QUOTA_LOCK:
+        _AGY_QUOTA_CACHE["ts"] = time.monotonic()
+        _AGY_QUOTA_CACHE["groups"] = valid_groups
+    return list(valid_groups)
+
+
+def _get_agy_quota_summary(
+    warn_pct: float | None = None,
+    timeout_sec: float = 10.0,
+    use_cache: bool = True,
+) -> tuple[str, list[str]]:
+    """返回 (简短配额摘要, 低配额告警列表)。异常或超时时静默降级，不阻塞调用方。"""
+    threshold = (
+        float(warn_pct)
+        if warn_pct is not None
+        else float(security.RUNTIME_CONFIG.get("agy_quota_warn_pct", 15))
+    )
+    try:
+        groups = _fetch_agy_quota_groups(timeout_sec=timeout_sec, use_cache=use_cache)
+    except Exception:
+        return "", []
+    if not groups:
+        return "", []
+
+    parts: list[str] = []
+    warnings: list[str] = []
+    for grp in groups:
+        gname = str(grp.get("name") or "Models")
+        for b in grp.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            frac = b.get("remaining_fraction")
+            if not isinstance(frac, (int, float)):
+                continue
+            pct = round(float(frac) * 100, 1)
+            win = str(b.get("window") or b.get("name") or b.get("id") or "quota")
+            reset_time = str(b.get("reset_time") or "").strip()
+            parts.append(f"{win}={pct}%")
+            if pct <= threshold:
+                level = "严重偏低" if pct <= 5.0 else "偏低"
+                reset_note = f"，重置时间 {reset_time}" if reset_time else ""
+                warnings.append(f"⚠️ [{gname}] {win} 配额{level}（仅剩 {pct}%{reset_note}）")
+    return " | ".join(parts), warnings
+
+
+def get_agent_usage() -> str:
+    """查询本机 agy 账号配额余量与重置时间（无需启动对话）。"""
+    groups = _fetch_agy_quota_groups(timeout_sec=15.0, use_cache=False)
+    if not groups:
+        return "agy usage 未返回配额分组数据。"
+
+    warn_pct = float(security.RUNTIME_CONFIG.get("agy_quota_warn_pct", 15))
+    lines = ["=== agy 账号配额余量 ==="]
+    for grp in groups:
+        gname = str(grp.get("name") or "Models")
+        gdesc = str(grp.get("description") or "").strip()
+        lines.append(f"\n[{gname}]" + (f" ({gdesc})" if gdesc else ""))
+        for b in grp.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            bname = str(b.get("name") or b.get("window") or b.get("id") or "Quota")
+            frac = b.get("remaining_fraction")
+            pct = round(float(frac) * 100, 1) if isinstance(frac, (int, float)) else None
+            pct_str = f"{pct}%" if pct is not None else str(b.get("remaining", "?"))
+            reset_time = str(b.get("reset_time") or "").strip()
+            detail = f"- {bname}: 剩余 {pct_str}"
+            if pct is not None and pct <= warn_pct:
+                detail += " ⚠️"
+            if reset_time:
+                detail += f" | 重置时间: {reset_time}"
+            lines.append(detail)
+    return security.truncate("\n".join(lines))
+
+
+def list_agy_conversations(limit: int = 20, sort: str = "recent") -> str:
+    """列出本机 agy 已保存的历史对话（默认按最近修改倒序），便于传 session_id 续聊。"""
+    sort_norm = (sort or "recent").strip().lower()
+    if sort_norm == "age":
+        sort_norm = "recent"
+    if sort_norm not in ("recent", "oldest", "size"):
+        raise ValueError("sort 仅支持 'recent'、'oldest' 或 'size'。")
+    lim = max(1, min(int(limit), 100))
+
+    agy_bin = _find_agent_binary("agy")
+    if sort_norm in ("recent", "oldest"):
+        cmd = [agy_bin, "conversations", "list", "--limit", "0", "--sort", "age"]
+    else:
+        cmd = [agy_bin, "conversations", "list", "--limit", str(lim), "--sort", "size"]
+
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if res.returncode != 0:
+        err = (res.stderr or res.stdout or "").strip()
+        raise RuntimeError(f"查询 agy 历史对话失败 (rc={res.returncode}): {err or '(无输出)'}")
+
+    raw_lines = [ln.rstrip() for ln in (res.stdout or "").splitlines()]
+    if not raw_lines:
+        return "暂无 agy 历史对话记录。"
+
+    if sort_norm == "size":
+        out = "\n".join(raw_lines)
+        return security.truncate(
+            out + "\n\n提示: 可将任意 ID 作为 session_id 传给 start_agent_task(agent='agy', session_id='<ID>', ...) 续聊。"
+        )
+
+    summary_line = ""
+    header_line = ""
+    row_lines: list[str] = []
+    for ln in raw_lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("Saved conversations:"):
+            summary_line = stripped
+        elif stripped.startswith("ID ") or stripped.startswith("ID\t"):
+            header_line = ln
+        elif stripped.startswith("Showing "):
+            continue
+        elif re.match(r"^[0-9a-fA-F-]{8,}\s+", stripped):
+            row_lines.append(ln)
+
+    if not row_lines:
+        return security.truncate("\n".join(raw_lines))
+
+    total = len(row_lines)
+    ordered = list(reversed(row_lines)) if sort_norm == "recent" else row_lines
+    shown = ordered[:lim]
+
+    lines: list[str] = []
+    if summary_line:
+        lines.append(summary_line)
+    if header_line:
+        lines.append("")
+        lines.append(header_line)
+    lines.extend(shown)
+    order_label = "最近修改倒序" if sort_norm == "recent" else "最早修改正序"
+    lines.append(f"\nShowing {len(shown)} of {total} conversations ({order_label}).")
+    lines.append("提示: 可将任意 ID 作为 session_id 传给 start_agent_task(agent='agy', session_id='<ID>', ...) 续聊。")
+    return security.truncate("\n".join(lines))
+
+
+def _prepare_agy_json_schema(raw_schema: str) -> tuple[str, str]:
+    """校验并准备 agy --json-schema 参数。返回 (mode: 'inline'|'file', payload)。"""
+    cleaned = (raw_schema or "").strip()
+    if not cleaned:
+        return "", ""
+    if cleaned.startswith("{"):
+        try:
+            obj = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"json_schema 不是合法的 JSON: {exc}") from exc
+        if not isinstance(obj, dict):
+            raise ValueError("json_schema 必须是 JSON 对象（dict）。")
+        compact = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+        return "inline", compact
+
+    resolved = security.resolve_safe_path(cleaned, must_exist=True)
+    if not resolved.is_file():
+        raise ValueError(f"json_schema 路径不是文件: {resolved}")
+    try:
+        obj = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"读取或解析 json_schema 文件失败 ({resolved}): {exc}") from exc
+    if not isinstance(obj, dict):
+        raise ValueError(f"json_schema 文件内容必须是 JSON 对象: {resolved}")
+    return "file", str(resolved)
+
+
+def _compute_agy_soft_timeout_sec(runtime_limit: int) -> int:
+    """计算传给 agy --print-timeout 的软超时（预留收尾缓冲，避免直接被硬杀丢掉部分输出）。"""
+    if runtime_limit > 60:
+        return runtime_limit - 30
+    return max(10, runtime_limit - 10)
 
 
 def _build_agent_command(
     agent: str,
     bin_path: str,
     prompt: str,
+    prompt_path: Path,
     work_dir: Path,
     extra_dirs: list[Path],
     session_id: str,
@@ -128,21 +416,44 @@ def _build_agent_command(
     effort: str,
     mode: str,
     last_msg_path: Path,
+    soft_timeout_sec: int | None = None,
+    sandbox: bool = False,
+    disable_slash_commands: bool = False,
+    json_schema: str = "",
 ) -> tuple[list[str], bool]:
     if agent == "agy":
-        argv = [bin_path, "--output-format", "json", *AGY_MODE_FLAGS[mode]]
+        argv = [bin_path, "--output-format", "stream-json", *AGY_MODE_FLAGS[mode]]
+        if sandbox:
+            argv.append("--sandbox")
+        if disable_slash_commands:
+            argv.append("--disable-slash-commands")
+        if soft_timeout_sec is not None and soft_timeout_sec > 0:
+            argv += ["--print-timeout", f"{int(soft_timeout_sec)}s"]
+        if json_schema:
+            argv += ["--json-schema", json_schema]
         if model:
             argv += ["--model", model]
         if effort:
             argv += ["--effort", effort]
+
+        effective_prompt = prompt
+        dirs_to_add = [work_dir, *extra_dirs]
+        if len(prompt.encode("utf-8")) > AGY_INLINE_PROMPT_LIMIT_BYTES:
+            # 规避 Linux 单命令行参数 MAX_ARG_STRLEN (128KB) 限制
+            dirs_to_add.append(prompt_path.parent)
+            effective_prompt = (
+                f"完整任务指令因长度超过命令行限制已保存在文件 {prompt_path} 中。"
+                f"请先完整读取 {prompt_path}，然后严格按其中的要求执行并汇报结果。"
+            )
+
         seen_dirs: set[Path] = set()
-        for d in [work_dir, *extra_dirs]:
+        for d in dirs_to_add:
             if d not in seen_dirs:
                 seen_dirs.add(d)
                 argv += ["--add-dir", str(d)]
         if session_id:
             argv += ["-r", session_id]
-        argv.append(f"--print={prompt}")
+        argv.append(f"--print={effective_prompt}")
         return argv, False
 
     common = ["--skip-git-repo-check", "--json", "-o", str(last_msg_path)]
@@ -166,28 +477,231 @@ def _build_agent_command(
     return argv, True
 
 
+def _compact_one_line(text: str, limit: int = 130) -> str:
+    s = " ".join((text or "").split())
+    return s if len(s) <= limit else s[: limit - 3] + "..."
+
+
+def _summarize_codex_event(evt: dict[str, Any]) -> str | None:
+    etype = str(evt.get("type", ""))
+    if etype == "turn.started":
+        return "turn.started"
+    if etype == "turn.completed":
+        usage = evt.get("usage") or {}
+        in_tok = usage.get("input_tokens")
+        out_tok = usage.get("output_tokens")
+        if in_tok is not None or out_tok is not None:
+            return f"turn.completed (in={in_tok}, out={out_tok})"
+        return "turn.completed"
+
+    if etype not in ("item.started", "item.completed"):
+        return None
+    item = evt.get("item") or {}
+    itype = str(item.get("type", ""))
+
+    if itype == "command_execution":
+        cmd = _compact_one_line(str(item.get("command", "")), 100)
+        if etype == "item.started":
+            return f"[run] {cmd}"
+        rc = item.get("exit_code")
+        return f"[cmd rc={rc}] {cmd}"
+    if itype == "file_change" and etype == "item.completed":
+        changes = item.get("changes") or []
+        paths = [str(c.get("path", "")) for c in changes if isinstance(c, dict) and c.get("path")]
+        if paths:
+            return f"[file_change] {', '.join(paths[:5])}"
+        return "[file_change]"
+    if itype == "mcp_tool_call":
+        tool = item.get("tool") or item.get("name") or "mcp_tool"
+        state = "start" if etype == "item.started" else "done"
+        return f"[mcp:{state}] {tool}"
+    if itype == "agent_message" and etype == "item.completed":
+        txt = _compact_one_line(str(item.get("text", "")), 110)
+        if txt:
+            return f"[msg] {txt}"
+    return None
+
+
+def _extract_agy_result_fields(res: dict[str, Any], parsed: dict[str, Any], responses: list[str]) -> None:
+    if res.get("conversation_id"):
+        parsed["session_id"] = str(res["conversation_id"])
+    if res.get("response"):
+        responses.append(str(res["response"]))
+    status = res.get("status")
+    if status and status != "SUCCESS":
+        parsed["errors"].append(f"agy status={status}")
+    err = res.get("error")
+    if err:
+        err_msg = err.get("message") if isinstance(err, dict) else str(err)
+        if err_msg:
+            parsed["errors"].append(str(err_msg))
+    usage = res.get("usage")
+    if isinstance(usage, dict) and any(usage.get(k) for k in ("input_tokens", "output_tokens", "total_tokens", "thinking_tokens")):
+        parsed["usage"] = usage
+    num_turns = res.get("num_turns")
+    if isinstance(num_turns, int) and num_turns >= 0:
+        parsed["num_turns"] = num_turns
+
+
+def _format_usage_line(usage: dict[str, Any], num_turns: int | None) -> str:
+    parts: list[str] = []
+    if num_turns is not None:
+        parts.append(f"turns={num_turns}")
+    for key, label in (
+        ("input_tokens", "in"),
+        ("output_tokens", "out"),
+        ("thinking_tokens", "think"),
+        ("cache_read_tokens", "cache"),
+        ("total_tokens", "total"),
+    ):
+        val = usage.get(key)
+        if isinstance(val, int) and val > 0:
+            parts.append(f"{label}={val:,}")
+    return " | ".join(parts)
+
+
+def _summarize_agy_stream_event(evt: dict[str, Any]) -> str | None:
+    ev_name = str(evt.get("event") or evt.get("type") or "").strip()
+    if not ev_name:
+        return None
+    if ev_name.endswith("_delta") or ev_name in ("delta", "text", "thinking"):
+        return None
+    if ev_name == "init":
+        init_obj = evt.get("init") if isinstance(evt.get("init"), dict) else {}
+        model = str(init_obj.get("model") or "").strip()
+        return f"[init] model={model}" if model else "[init]"
+    if ev_name == "step_update":
+        su = evt.get("step_update") if isinstance(evt.get("step_update"), dict) else {}
+        step_type = str(su.get("step_type") or "step")
+        state = str(su.get("state") or "").upper()
+        # 跳过纯流式增量分片（ACTIVE agent_response 只带 text_delta）
+        if state == "ACTIVE" and step_type == "agent_response" and ("text_delta" in su or "thinking_delta" in su):
+            return None
+        extra = ""
+        for k in ("tool", "tool_name", "name", "command", "summary", "message"):
+            v = su.get(k)
+            if isinstance(v, str) and v.strip():
+                extra = v.strip()
+                break
+            if isinstance(v, dict) and v.get("name"):
+                extra = str(v["name"])
+                break
+        if state == "DONE" and isinstance(su.get("duration_seconds"), (int, float)):
+            dur = f"{float(su['duration_seconds']):.1f}s"
+            extra = f"{extra} ({dur})" if extra else dur
+        label = f"[step:{step_type}:{state}]" if state else f"[step:{step_type}]"
+        return _compact_one_line(f"{label} {extra}".strip(), 120)
+    if ev_name == "command_result":
+        cmd_name = (evt.get("command") or {}).get("name") or "command"
+        return f"[cmd] {cmd_name}"
+    if ev_name == "result":
+        res = evt.get("result") if isinstance(evt.get("result"), dict) else evt
+        st = res.get("status") or "done"
+        turns = res.get("num_turns")
+        suffix = f" (turns={turns})" if isinstance(turns, int) else ""
+        return f"[result] status={st}{suffix}"
+    detail = ""
+    for k in ("tool", "name", "command", "message", "status", "step"):
+        v = evt.get(k)
+        if isinstance(v, str) and v.strip():
+            detail = v.strip()
+            break
+        if isinstance(v, dict) and v.get("name"):
+            detail = str(v["name"])
+            break
+    if detail:
+        return _compact_one_line(f"[{ev_name}] {detail}", 120)
+    return f"[{ev_name}]"
+
+
 def _parse_agent_output(agent: str, task_dir: Path) -> dict[str, Any]:
     stdout_path = task_dir / "stdout.log"
     last_msg_path = task_dir / "last_message.txt"
+    stderr_path = task_dir / "stderr.log"
     stdout_text = stdout_path.read_text(encoding="utf-8", errors="replace") if stdout_path.is_file() else ""
+    stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace") if stderr_path.is_file() else ""
 
-    parsed: dict[str, Any] = {"session_id": "", "response": "", "errors": [], "raw_tail": ""}
+    parsed: dict[str, Any] = {
+        "session_id": "",
+        "response": "",
+        "errors": [],
+        "progress_tail": [],
+        "raw_tail": "",
+        "usage": {},
+        "num_turns": None,
+    }
     if agent == "agy":
         stripped = stdout_text.strip()
+        responses: list[str] = []
         if stripped:
             try:
                 data = json.loads(stripped)
-                parsed["session_id"] = str(data.get("conversation_id", ""))
-                parsed["response"] = str(data.get("response", ""))
-                if data.get("status") and data.get("status") != "SUCCESS":
-                    parsed["errors"].append(f"agy status={data.get('status')}")
-                return parsed
+                if isinstance(data, dict) and "event" not in data:
+                    _extract_agy_result_fields(data, parsed, responses)
+                    parsed["response"] = "\n\n".join(responses).strip()
+                    return parsed
             except json.JSONDecodeError:
                 pass
+            # 兼容 agy 1.6.x stream-json ({"event": ..., "result": {...}}) 及旧顶层 NDJSON 格式
+            progress: list[str] = []
+            saw_json = False
+            for line in stripped.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("AGY_ERROR"):
+                    parsed["errors"].append(_compact_one_line(line, 240))
+                    continue
+                if not line.startswith("{"):
+                    continue
+                try:
+                    evt = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(evt, dict):
+                    continue
+                saw_json = True
+                ev_name = str(evt.get("event") or "")
+                if ev_name == "result" and isinstance(evt.get("result"), dict):
+                    _extract_agy_result_fields(evt["result"], parsed, responses)
+                else:
+                    if evt.get("conversation_id"):
+                        parsed["session_id"] = str(evt["conversation_id"])
+                    if evt.get("response"):
+                        responses.append(str(evt["response"]))
+                    if ev_name == "error" or evt.get("error"):
+                        err_obj = evt.get("error") or evt.get("message") or evt
+                        err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                        if err_msg:
+                            parsed["errors"].append(_compact_one_line(str(err_msg), 240))
+                    if isinstance(evt.get("usage"), dict) and any(
+                        evt["usage"].get(k) for k in ("input_tokens", "output_tokens", "total_tokens")
+                    ):
+                        parsed["usage"] = evt["usage"]
+                    if isinstance(evt.get("num_turns"), int):
+                        parsed["num_turns"] = evt["num_turns"]
+
+                ev_summary = _summarize_agy_stream_event(evt)
+                if ev_summary:
+                    progress.append(ev_summary)
+
+            if saw_json or responses or parsed["session_id"] or progress or parsed["errors"]:
+                parsed["response"] = "\n\n".join(responses).strip()
+                parsed["progress_tail"] = progress[-8:]
+                if not parsed["response"] and not saw_json:
+                    parsed["raw_tail"] = "\n".join(stdout_text.splitlines()[-40:])
+                return parsed
+
+        # 从 stderr 补抓 AGY_ERROR / conversation not found / print-timeout 等关键诊断
+        for sline in stderr_text.splitlines():
+            sc = sline.strip()
+            if sc.startswith("AGY_ERROR") or ("conversation" in sc.lower() and "not found" in sc.lower()):
+                parsed["errors"].append(_compact_one_line(sc, 240))
         parsed["raw_tail"] = "\n".join(stdout_text.splitlines()[-40:])
         return parsed
 
     messages: list[str] = []
+    progress_events: list[str] = []
     for line in stdout_text.splitlines():
         line = line.strip()
         if not line or not line.startswith("{"):
@@ -195,6 +709,8 @@ def _parse_agent_output(agent: str, task_dir: Path) -> dict[str, Any]:
         try:
             evt = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(evt, dict):
             continue
         etype = evt.get("type", "")
         if etype == "thread.started" and evt.get("thread_id"):
@@ -207,42 +723,186 @@ def _parse_agent_output(agent: str, task_dir: Path) -> dict[str, Any]:
             msg = evt.get("message") or (evt.get("error") or {}).get("message") or json.dumps(evt, ensure_ascii=False)
             parsed["errors"].append(str(msg))
 
+        summary = _summarize_codex_event(evt)
+        if summary:
+            progress_events.append(summary)
+
     last_msg = last_msg_path.read_text(encoding="utf-8", errors="replace").strip() if last_msg_path.is_file() else ""
     parsed["response"] = last_msg or "\n\n".join(messages).strip()
+    parsed["progress_tail"] = progress_events[-8:]
     return parsed
+
+
+def _cancel_timer_locked(task_id: str) -> None:
+    timer = AGENT_TIMERS.pop(task_id, None)
+    if timer is not None:
+        timer.cancel()
+
+
+def _count_running_agents() -> int:
+    with AGENT_LOCK:
+        return sum(1 for proc in AGENT_PROCS.values() if proc.poll() is None)
+
+
+def _finalize_task_locked(
+    task_id: str,
+    task_dir: Path,
+    returncode: int | None,
+    forced_status: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """在持有 AGENT_LOCK 时原子收尾 Agent 任务，返回 (meta, parsed, newly_finalized)。"""
+    meta_path = task_dir / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    agent = str(meta["agent"])
+
+    _cancel_timer_locked(task_id)
+    AGENT_PROCS.pop(task_id, None)
+    start_mono = AGENT_START_MONO.pop(task_id, None)
+    recorded_forced = AGENT_FORCED_STATUS.pop(task_id, None)
+
+    parsed = _parse_agent_output(agent, task_dir)
+    if parsed["session_id"] and not meta.get("session_id"):
+        meta["session_id"] = parsed["session_id"]
+
+    newly_finalized = False
+    if meta.get("status") == "running":
+        final_status = forced_status or recorded_forced or ("done" if returncode == 0 else "failed")
+        meta["status"] = final_status
+        meta["returncode"] = returncode
+        meta["finished_at"] = meta.get("finished_at") or _now_str()
+        if start_mono is not None:
+            meta["duration_sec"] = round(max(0.0, time.monotonic() - start_mono), 2)
+        else:
+            fallback_dur = _parse_created_duration(meta)
+            if fallback_dur is not None:
+                meta["duration_sec"] = round(fallback_dur, 2)
+        security.write_json_atomic(meta_path, meta)
+        newly_finalized = True
+
+    ev = AGENT_EVENTS.get(task_id)
+    if ev is not None:
+        ev.set()
+
+    return meta, parsed, newly_finalized
+
+
+def _watch_agent(task_id: str, proc: subprocess.Popen[Any], task_dir: Path) -> None:
+    """后台 Watcher：Agent 退出瞬间精准记时、更新 session_id 并触发完成通知。"""
+    try:
+        rc = proc.wait()
+    except Exception:
+        rc = proc.poll()
+
+    with AGENT_LOCK:
+        meta, parsed, newly_finalized = _finalize_task_locked(task_id, task_dir, rc)
+        AGENT_EVENTS.pop(task_id, None)
+
+    if newly_finalized:
+        notify.notify_agent_finished(meta, parsed=parsed)
+
+
+def _on_agent_timeout(task_id: str) -> None:
+    task_dir = AGENT_TASKS_DIR / task_id
+    with AGENT_LOCK:
+        proc = AGENT_PROCS.get(task_id)
+        AGENT_TIMERS.pop(task_id, None)
+        if proc is None or proc.poll() is not None:
+            return
+        AGENT_FORCED_STATUS[task_id] = "timed_out"
+        pgid = proc.pid
+        ev = AGENT_EVENTS.get(task_id)
+
+    security.kill_process_group(pgid, grace_sec=3.0)
+    if ev is not None:
+        ev.wait(timeout=4.0)
+
+    meta_path = task_dir / "meta.json"
+    if not meta_path.is_file():
+        return
+    with AGENT_LOCK:
+        meta, parsed, newly_finalized = _finalize_task_locked(
+            task_id, task_dir, proc.poll(), forced_status="timed_out"
+        )
+        AGENT_EVENTS.pop(task_id, None)
+    if newly_finalized:
+        notify.notify_agent_finished(meta, parsed=parsed)
 
 
 def _refresh_task_meta(task_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     meta_path = task_dir / "meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"任务不存在: {task_dir.name}")
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    task_id = str(meta["task_id"])
-    agent = str(meta["agent"])
 
+    notify_payload: tuple[dict[str, Any], dict[str, Any]] | None = None
     with AGENT_LOCK:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        task_id = str(meta["task_id"])
+        agent = str(meta["agent"])
         proc = AGENT_PROCS.get(task_id)
         if proc is not None:
             rc = proc.poll()
             if rc is not None:
-                meta["returncode"] = rc
-                meta["finished_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                if meta.get("status") != "stopped":
-                    meta["status"] = "done" if rc == 0 else "failed"
-                AGENT_PROCS.pop(task_id, None)
-        elif meta.get("status") == "running":
-            if not security.pid_alive(int(meta.get("pid", 0))):
-                meta["status"] = "finished_after_restart"
-                meta["finished_at"] = meta.get("finished_at") or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                meta, parsed, newly_finalized = _finalize_task_locked(task_id, task_dir, rc)
+                AGENT_EVENTS.pop(task_id, None)
+                if newly_finalized:
+                    notify_payload = (meta, parsed)
+                result = (meta, parsed)
+            else:
+                parsed = _parse_agent_output(agent, task_dir)
+                if parsed["session_id"] and not meta.get("session_id"):
+                    meta["session_id"] = parsed["session_id"]
+                    security.write_json_atomic(meta_path, meta)
+                result = (meta, parsed)
+        else:
+            changed = False
+            if meta.get("status") == "running":
+                if not security.pid_alive(int(meta.get("pid", 0))):
+                    meta["status"] = "finished_after_restart"
+                    meta["finished_at"] = meta.get("finished_at") or _now_str()
+                    changed = True
 
-    parsed = _parse_agent_output(agent, task_dir)
-    if parsed["session_id"] and not meta.get("session_id"):
-        meta["session_id"] = parsed["session_id"]
-    if meta.get("status") == "finished_after_restart" and parsed["response"]:
-        meta["status"] = "done"
+            parsed = _parse_agent_output(agent, task_dir)
+            if parsed["session_id"] and not meta.get("session_id"):
+                meta["session_id"] = parsed["session_id"]
+                changed = True
+            if meta.get("status") == "finished_after_restart" and parsed["response"]:
+                meta["status"] = "done"
+                changed = True
 
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    return meta, parsed
+            if changed:
+                security.write_json_atomic(meta_path, meta)
+            result = (meta, parsed)
+
+    if notify_payload is not None:
+        notify.notify_agent_finished(notify_payload[0], parsed=notify_payload[1])
+    return result
+
+
+def _get_git_status_summary(cwd_str: str) -> str:
+    """轻量读取工作区 git 变更摘要（超时 2s，非 git 目录静默返回空）。"""
+    if not shutil.which("git"):
+        return ""
+    cwd = Path(cwd_str)
+    if not cwd.is_dir():
+        return ""
+    try:
+        res = subprocess.run(
+            ["git", "status", "--short"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        if res.returncode != 0:
+            return ""
+        lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+        if not lines:
+            return ""
+        if len(lines) > 20:
+            return "\n".join(lines[:20]) + f"\n... (共 {len(lines)} 项变更)"
+        return "\n".join(lines)
+    except Exception:
+        return ""
 
 
 def get_agent_info() -> str:
@@ -269,10 +929,18 @@ def get_agent_info() -> str:
     lines.append(f"- codex 默认模型: {codex_label}")
     lines.append("  说明: 调用 start_agent_task 时 model 留空即使用上述默认模型。")
 
-    lines.append("\n=== 可选执行模式 (mode) ===")
+    lines.append("\n=== 可选执行模式 (mode) 与参数 ===")
     lines.append("- auto（默认）: 允许按指令直接读写文件与执行工具/命令（非交互免确认）")
     lines.append("- edit: 偏编辑模式（agy 使用 accept-edits，codex 使用 workspace-write + approve-for-me）")
     lines.append("- readonly: 只读规划/分析（agy 使用 plan，codex 使用 read-only）")
+    lines.append("- effort（agy 支持）: none | low | medium | high | xhigh | max")
+    lines.append("- agy 专属可选参数: sandbox=true、disable_slash_commands=true、json_schema（JSON 字符串或白名单 schema 文件路径）")
+    lines.append("- 相关只读工具: get_agent_usage（查配额）、list_agy_conversations（查本地历史对话以续聊）")
+
+    quota_summary, quota_warnings = _get_agy_quota_summary(timeout_sec=10.0, use_cache=True)
+    if quota_summary:
+        lines.append(f"\n=== agy 配额概况 ===\n- {quota_summary}")
+        lines.extend(quota_warnings)
 
     lines.append("\n=== 允许的工作目录 (cwd / add_dirs) ===")
     for root in security.ALLOWED_ROOTS:
@@ -289,6 +957,10 @@ def start_agent_task(
     effort: str = "",
     mode: str = "auto",
     add_dirs: list[str] | None = None,
+    max_runtime_sec: int | None = None,
+    sandbox: bool = False,
+    disable_slash_commands: bool = False,
+    json_schema: str = "",
 ) -> str:
     agent_norm = (agent or "").strip().lower()
     if agent_norm not in ("agy", "codex"):
@@ -298,6 +970,20 @@ def start_agent_task(
     mode_norm = (mode or "auto").strip().lower()
     if mode_norm not in ("readonly", "edit", "auto"):
         raise ValueError("mode 仅支持 'auto'、'edit' 或 'readonly'。")
+    if json_schema and json_schema.strip() and agent_norm != "agy":
+        raise ValueError("json_schema 目前仅支持 agy。")
+
+    schema_mode, schema_payload = _prepare_agy_json_schema(json_schema) if agent_norm == "agy" else ("", "")
+
+    max_conc = int(security.RUNTIME_CONFIG.get("max_concurrent_agents", 3))
+    if _count_running_agents() >= max_conc:
+        raise RuntimeError(
+            f"当前运行中的本地 Agent 任务已达上限 ({max_conc})，请先等待完成或用 stop_agent_task 终止不需要的任务。"
+        )
+
+    max_allowed_runtime = int(security.RUNTIME_CONFIG.get("max_agent_runtime_sec", 7200))
+    raw_runtime = max_runtime_sec if max_runtime_sec is not None else max_allowed_runtime
+    runtime_limit = max(60, min(int(raw_runtime), max_allowed_runtime))
 
     work_dir = _resolve_agent_dir(cwd)
     extra_dirs = [_resolve_agent_dir(d) for d in (add_dirs or []) if str(d).strip()]
@@ -313,10 +999,23 @@ def start_agent_task(
     prompt_path = task_dir / "prompt.txt"
     prompt_path.write_text(prompt, encoding="utf-8")
 
+    json_schema_arg = ""
+    if schema_mode == "inline":
+        if len(schema_payload.encode("utf-8")) > AGY_INLINE_SCHEMA_LIMIT_BYTES:
+            schema_file = task_dir / "schema.json"
+            schema_file.write_text(schema_payload, encoding="utf-8")
+            json_schema_arg = str(schema_file)
+        else:
+            json_schema_arg = schema_payload
+    elif schema_mode == "file":
+        json_schema_arg = schema_payload
+
+    soft_timeout_sec = _compute_agy_soft_timeout_sec(runtime_limit) if agent_norm == "agy" else None
     argv, use_stdin = _build_agent_command(
         agent=agent_norm,
         bin_path=bin_path,
         prompt=prompt,
+        prompt_path=prompt_path,
         work_dir=work_dir,
         extra_dirs=extra_dirs,
         session_id=session_id.strip(),
@@ -324,6 +1023,10 @@ def start_agent_task(
         effort=effort.strip(),
         mode=mode_norm,
         last_msg_path=last_msg_path,
+        soft_timeout_sec=soft_timeout_sec,
+        sandbox=sandbox,
+        disable_slash_commands=disable_slash_commands,
+        json_schema=json_schema_arg,
     )
 
     stdout_f = stdout_path.open("w", encoding="utf-8")
@@ -344,14 +1047,13 @@ def start_agent_task(
         if stdin_f is not None:
             stdin_f.close()
 
-    with AGENT_LOCK:
-        AGENT_PROCS[task_id] = proc
-
+    start_mono = time.monotonic()
     meta = {
         "task_id": task_id,
         "agent": agent_norm,
         "status": "running",
         "pid": proc.pid,
+        "pgid": proc.pid,
         "cwd": str(work_dir),
         "add_dirs": [str(d) for d in extra_dirs],
         "model": model.strip() or "(default)",
@@ -360,19 +1062,65 @@ def start_agent_task(
         "requested_session_id": session_id.strip(),
         "session_id": session_id.strip(),
         "prompt_preview": prompt.strip().replace("\n", " ")[:160],
-        "created_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "created_at": _now_str(),
         "finished_at": "",
+        "duration_sec": None,
         "returncode": None,
+        "max_runtime_sec": runtime_limit,
+        "soft_timeout_sec": soft_timeout_sec,
+        "sandbox": bool(sandbox) if agent_norm == "agy" else False,
+        "disable_slash_commands": bool(disable_slash_commands) if agent_norm == "agy" else False,
+        "json_schema": bool(json_schema_arg),
     }
-    (task_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    security.write_json_atomic(task_dir / "meta.json", meta)
 
+    done_event = threading.Event()
+    timer = threading.Timer(runtime_limit, _on_agent_timeout, args=(task_id,))
+    timer.daemon = True
+    with AGENT_LOCK:
+        AGENT_PROCS[task_id] = proc
+        AGENT_TIMERS[task_id] = timer
+        AGENT_EVENTS[task_id] = done_event
+        AGENT_START_MONO[task_id] = start_mono
+    timer.start()
+
+    watcher = threading.Thread(
+        target=_watch_agent,
+        args=(task_id, proc, task_dir),
+        name=f"agent-watch-{task_id}",
+        daemon=True,
+    )
+    watcher.start()
+
+    extra_flags = ""
+    quota_lines: list[str] = []
+    if agent_norm == "agy":
+        flags = [f"soft_timeout={soft_timeout_sec}s"]
+        if sandbox:
+            flags.append("sandbox")
+        if disable_slash_commands:
+            flags.append("disable_slash_commands")
+        if json_schema_arg:
+            flags.append("json_schema")
+        extra_flags = f" | {', '.join(flags)}"
+
+        if mode_norm == "readonly" and disable_slash_commands:
+            quota_lines.append("⚠️ 注意: agy 1.6.x 中 disable_slash_commands=true 时 --mode plan 不生效。")
+
+        quota_summary, quota_warnings = _get_agy_quota_summary(timeout_sec=10.0, use_cache=True)
+        if quota_summary:
+            quota_lines.append(f"- 当前配额: {quota_summary}")
+        quota_lines.extend(quota_warnings)
+
+    quota_block = ("\n" + "\n".join(quota_lines)) if quota_lines else ""
     return (
         f"已启动后台任务:\n"
         f"- task_id: {task_id}\n"
-        f"- agent: {agent_norm} (pid={proc.pid})\n"
+        f"- agent: {agent_norm} (pid={proc.pid}) | max_runtime_sec: {runtime_limit}s{extra_flags}\n"
         f"- cwd: {work_dir}\n"
         f"- mode: {mode_norm} | model: {meta['model']}\n"
-        f"- 续聊 session_id: {meta['session_id'] or '(待生成，完成后通过 get_agent_task 获取)'}\n"
+        f"- 续聊 session_id: {meta['session_id'] or '(待生成，完成后通过 get_agent_task 获取)'}"
+        f"{quota_block}\n"
         f"\n请稍后调用 get_agent_task(task_id='{task_id}', wait_sec=20) 查看执行进度与结果。"
     )
 
@@ -386,25 +1134,47 @@ def get_agent_task(task_id: str, tail_lines: int = 80, wait_sec: int = 0) -> str
     if meta["status"] == "running" and wait > 0:
         deadline = time.monotonic() + wait
         while time.monotonic() < deadline:
-            time.sleep(0.5)
+            with AGENT_LOCK:
+                ev = AGENT_EVENTS.get(clean_id)
+            sleep_slice = min(0.5, max(0.05, deadline - time.monotonic()))
+            if ev is not None:
+                ev.wait(timeout=sleep_slice)
+            else:
+                time.sleep(sleep_slice)
             meta, parsed = _refresh_task_meta(task_dir)
             if meta["status"] != "running":
                 break
 
+    dur_str = security.format_duration(meta.get("duration_sec"))
     lines = [
         f"task_id: {meta['task_id']}",
-        f"agent: {meta['agent']} | status: {meta['status']} | returncode: {meta.get('returncode')}",
+        f"agent: {meta['agent']} | status: {meta['status']} | returncode: {meta.get('returncode')} | duration: {dur_str}",
         f"cwd: {meta['cwd']} | mode: {meta['mode']} | model: {meta['model']}",
         f"created_at: {meta['created_at']} | finished_at: {meta.get('finished_at') or '(进行中)'}",
         f"session_id: {meta.get('session_id') or '(暂未产出)'}",
     ]
+    usage_line = _format_usage_line(parsed.get("usage") or {}, parsed.get("num_turns"))
+    if usage_line:
+        lines.append(f"usage: {usage_line}")
+    if meta["agent"] == "agy" and meta.get("returncode") == 3:
+        lines.append("note: agy 返回退出码 3（流式输出中途遇到模型/Agent 错误，已尽量保留部分输出）。")
+    if meta["agent"] == "agy" and meta.get("session_id"):
+        lines.append(f"local_takeover: agy -r {meta['session_id']} (或在 agy agentview 查看)")
     if parsed["errors"]:
         lines.append("\n[错误信息]")
         lines.extend(f"- {e}" for e in parsed["errors"][:10])
+    if parsed["progress_tail"]:
+        lines.append("\n[最近执行进度]")
+        lines.extend(f"- {ev_line}" for ev_line in parsed["progress_tail"])
     if parsed["response"]:
         lines.append(f"\n[Agent 回复]\n{parsed['response']}")
     elif parsed["raw_tail"]:
         lines.append(f"\n[STDOUT 尾部]\n{parsed['raw_tail']}")
+
+    if meta["status"] != "running":
+        git_diff_summary = _get_git_status_summary(str(meta.get("cwd", "")))
+        if git_diff_summary:
+            lines.append(f"\n[工作区变更 (git status --short)]\n{git_diff_summary}")
 
     stderr_path = task_dir / "stderr.log"
     if stderr_path.is_file():
@@ -431,45 +1201,62 @@ def list_agent_tasks(limit: int = 20) -> str:
         except Exception as exc:
             lines.append(f"- {tdir.name}: 读取失败 ({exc})")
             continue
+        dur_str = security.format_duration(meta.get("duration_sec"))
         lines.append(
-            f"- {meta['task_id']} | {meta['agent']} | {meta['status']} | "
+            f"- {meta['task_id']} | {meta['agent']} | {meta['status']} | {dur_str} | "
             f"session={meta.get('session_id') or '-'} | cwd={meta['cwd']} | {meta['prompt_preview']}"
         )
     return security.truncate("\n".join(lines))
 
 
 def stop_agent_task(task_id: str) -> str:
+    """按进程组终止正在运行的 Agent 后台任务（支持服务重启后按 meta.json 中 pgid/pid 回退清理）。"""
     clean_id = security.validate_safe_id(task_id, "task_id")
     task_dir = AGENT_TASKS_DIR / clean_id
     meta_path = task_dir / "meta.json"
     if not meta_path.is_file():
         raise FileNotFoundError(f"任务不存在: {clean_id}")
 
+    pgid_to_kill = 0
+    done_event: threading.Event | None = None
+    in_memory_proc: subprocess.Popen[Any] | None = None
+
     with AGENT_LOCK:
         proc = AGENT_PROCS.get(clean_id)
-        if proc is None or proc.poll() is not None:
-            meta, _ = _refresh_task_meta(task_dir)
-            return f"任务 {clean_id} 当前未在运行（状态: {meta['status']}）。"
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                proc.kill()
-            proc.wait(timeout=3)
-        AGENT_PROCS.pop(clean_id, None)
+        if proc is not None and proc.poll() is None:
+            _cancel_timer_locked(clean_id)
+            AGENT_FORCED_STATUS[clean_id] = "stopped"
+            pgid_to_kill = proc.pid
+            done_event = AGENT_EVENTS.get(clean_id)
+            in_memory_proc = proc
 
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    meta["status"] = "stopped"
-    meta["returncode"] = proc.returncode
-    meta["finished_at"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    return f"已终止任务 {clean_id}。"
+    if in_memory_proc is not None:
+        security.kill_process_group(pgid_to_kill, grace_sec=3.0)
+        if done_event is not None:
+            done_event.wait(timeout=4.0)
+        with AGENT_LOCK:
+            meta, parsed, newly_finalized = _finalize_task_locked(
+                clean_id, task_dir, in_memory_proc.poll(), forced_status="stopped"
+            )
+            AGENT_EVENTS.pop(clean_id, None)
+        if newly_finalized:
+            notify.notify_agent_finished(meta, parsed=parsed)
+        return f"已终止任务 {clean_id} 及其进程组。"
+
+    # 非内存托管（已结束，或服务重启后的遗留运行中进程）：锁外调用 _refresh_task_meta，避免死锁
+    meta, _ = _refresh_task_meta(task_dir)
+    if meta["status"] != "running":
+        return f"任务 {clean_id} 当前未在运行（状态: {meta['status']}）。"
+
+    pgid = int(meta.get("pgid") or meta.get("pid") or 0)
+    security.kill_process_group(pgid, grace_sec=3.0)
+    with AGENT_LOCK:
+        meta, parsed, newly_finalized = _finalize_task_locked(
+            clean_id, task_dir, None, forced_status="stopped"
+        )
+    if newly_finalized:
+        notify.notify_agent_finished(meta, parsed=parsed)
+    return f"已终止任务 {clean_id} 及其进程组（按记录 PID={pgid} 清理）。"
 
 
 def get_agent_task_summary(task_id: str) -> str:
@@ -480,4 +1267,5 @@ def get_agent_task_summary(task_id: str) -> str:
         meta, _ = _refresh_task_meta(task_dir)
     except Exception as exc:
         return f"{clean_id}: 无法读取 ({exc})"
-    return f"{clean_id} | {meta['agent']} | {meta['status']} | session={meta.get('session_id') or '-'}"
+    dur_str = security.format_duration(meta.get("duration_sec"))
+    return f"{clean_id} | {meta['agent']} | {meta['status']} | {dur_str} | session={meta.get('session_id') or '-'}"

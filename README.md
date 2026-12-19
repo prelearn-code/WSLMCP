@@ -38,9 +38,10 @@
 ### 3. 代码结构
 * `server.py`：MCP 服务入口与 19 个工具注册。
 * `security.py`：配置加载、路径白名单与命令安全校验。
-* `files.py`：目录浏览、搜索、读写与 `edit_file` 精确编辑。
-* `jobs.py`：受控命令执行、超时自动转后台 Job、增量日志游标与进程组清理。
-* `agents.py`：本地 `agy` / `codex` 后台调度与有界等待。
+* `files.py`：目录浏览、基于 `rg` 的高速带超时搜索、读写与 `edit_file` 精确编辑。
+* `jobs.py`：受控命令执行、超时自动转后台 Job、后台 Watcher 精准记时、增量日志游标与进程组清理。
+* `agents.py`：本地 `agy` / `codex` 后台调度、后台 Watcher、进度观测（`progress_tail`）、超长 Prompt 保护与重启后进程组清理。
+* `notify.py`：任务结束异步通知（纯标准库实现，支持 Telegram / 飞书 / ntfy / Bark / 通用 Webhook）。
 * `handoff.py`：轻量级跨对话任务交接（`.sessions/`）。
 * `test_upgrade.py`：本地回归自检脚本（运行 `.venv/bin/python test_upgrade.py`）。
 
@@ -63,7 +64,8 @@ cp config.example.json config.json
 * **`allow_write_files`**：按需设为 `true` 开启 `write_file` 与 `edit_file`。
 * **`default_sync_wait_sec` / `max_job_runtime_sec` / `max_concurrent_jobs`**：控制普通命令默认同步等待秒数（默认 15s）、后台 Job 最长运行秒数（默认 1800s）与最大并发数（默认 5）。
 * **`allowed_commands` / `blocked_subcommands`**：按需补充编译或文件命令（如 `python3`、`pytest`、`gcc`、`cmake` 等）。注意默认 `blocked_subcommands` 包含 `"chmod"` 且黑名单优先。
-* **`allowed_hosts`**：绑定固定公网域名时建议填入对应域名以启用 Host 校验。
+* **`allowed_hosts`**：绑定固定公网域名时建议填入对应域名与本地端口（如 `["127.0.0.1:8766", "localhost:8766", "xxx.ts.net"]`）以启用 DNS Rebinding 防护。
+* **`notify`**：可选任务结束推送配置（支持 `telegram` / `feishu` / `ntfy` / `bark` / `generic`）。普通短命令不刷屏，仅转入后台或耗时超过 `min_job_duration_sec`（默认 30s）的 Job 以及异步 Agent 任务结束时推送。
 
 > 修改配置或代码后，重启 MCP 服务即可生效；端口与 `secret_path` 不变时无需重启外网隧道。
 

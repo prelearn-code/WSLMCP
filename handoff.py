@@ -66,7 +66,7 @@ def save_handoff(
         "created_at": created_at,
         "updated_at": now,
     }
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    security.write_json_atomic(path, data)
     return (
         f"已保存项目交接上下文: {project.strip()}\n"
         f"- 文件: {path}\n"
