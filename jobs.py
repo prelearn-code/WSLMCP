@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import secrets
 import subprocess
 import threading
@@ -79,11 +80,68 @@ def _finalize_job_locked(
         security.write_json_atomic(meta_path, meta)
         newly_finalized = True
 
+    lock_name = str(meta.get("resource_lock") or "")
+    if lock_name and (newly_finalized or meta.get("status") != "running"):
+        security.release_resource_lock(lock_name, job_id)
+
     ev = JOB_EVENTS.get(job_id)
     if ev is not None:
         ev.set()
 
     return meta, newly_finalized, was_promoted
+
+
+def _read_job_tail_for_email(job_dir: Path, max_chars: int = 4000) -> str:
+    sections: list[str] = []
+    for label, fname in (("STDOUT", "stdout.log"), ("STDERR", "stderr.log")):
+        fpath = job_dir / fname
+        if not fpath.is_file():
+            continue
+        try:
+            text, _, total = _read_log_chunk(fpath, max(0, fpath.stat().st_size - max_chars), max_chars)
+        except OSError:
+            continue
+        if text.strip():
+            prefix = f"... [仅展示末尾 {len(text)} / {total} 字节]\n" if total > max_chars else ""
+            sections.append(f"[{label}]\n{prefix}{text.strip()}")
+    return "\n\n".join(sections)[:max_chars]
+
+
+def _make_job_gmail_callback(job_id: str, job_dir: Path):
+    def _on_done(ok: bool, detail: str) -> None:
+        meta_path = job_dir / "meta.json"
+        with JOB_LOCK:
+            if not meta_path.is_file():
+                return
+            try:
+                cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                cur["gmail_notified"] = ok
+                cur["gmail_notify_detail"] = detail
+                security.write_json_atomic(meta_path, cur)
+            except OSError:
+                pass
+    return _on_done
+
+
+def _dispatch_job_notification(job_id: str, job_dir: Path, meta: dict[str, Any], *, promoted_to_background: bool) -> None:
+    tail_log = _read_job_tail_for_email(job_dir)
+    dispatched, reason = notify.notify_job_finished(
+        meta,
+        promoted_to_background=promoted_to_background,
+        tail_log=tail_log,
+        on_done=_make_job_gmail_callback(job_id, job_dir),
+    )
+    if not dispatched:
+        meta_path = job_dir / "meta.json"
+        with JOB_LOCK:
+            if meta_path.is_file():
+                try:
+                    cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                    cur["gmail_notified"] = False
+                    cur["gmail_notify_detail"] = reason
+                    security.write_json_atomic(meta_path, cur)
+                except OSError:
+                    pass
 
 
 def _watch_job(job_id: str, proc: subprocess.Popen[Any], job_dir: Path) -> None:
@@ -98,7 +156,7 @@ def _watch_job(job_id: str, proc: subprocess.Popen[Any], job_dir: Path) -> None:
         JOB_EVENTS.pop(job_id, None)
 
     if newly_finalized:
-        notify.notify_job_finished(meta, promoted_to_background=was_promoted)
+        _dispatch_job_notification(job_id, job_dir, meta, promoted_to_background=was_promoted)
 
 
 def _on_job_timeout(job_id: str) -> None:
@@ -126,7 +184,7 @@ def _on_job_timeout(job_id: str) -> None:
         )
         JOB_EVENTS.pop(job_id, None)
     if newly_finalized:
-        notify.notify_job_finished(meta, promoted_to_background=was_promoted)
+        _dispatch_job_notification(job_id, job_dir, meta, promoted_to_background=was_promoted)
 
 
 def _decode_utf8_safe(raw: bytes) -> tuple[str, int]:
@@ -191,7 +249,7 @@ def _refresh_job_meta(job_dir: Path) -> dict[str, Any]:
                 security.write_json_atomic(meta_path, meta)
 
     if notify_payload is not None:
-        notify.notify_job_finished(notify_payload[0], promoted_to_background=notify_payload[1])
+        _dispatch_job_notification(str(notify_payload[0]["job_id"]), job_dir, notify_payload[0], promoted_to_background=notify_payload[1])
     return meta
 
 
@@ -206,10 +264,24 @@ def run_command(
     sync_wait_sec: int | None = None,
     max_runtime_sec: int = 600,
     timeout_sec: int | None = None,
+    notify_gmail: bool = True,
+    notify_to: str = "",
+    notify_tag: str = "",
+    note: str = "",
+    resource_lock: str = "",
 ) -> str:
     """在白名单工作目录中执行受控命令。短命令同步返回；超出 sync_wait_sec 自动转后台 Job 并返回 job_id。"""
     work_dir = security.resolve_work_dir(cwd)
     mode, validated = security.validate_command(command, work_dir=work_dir)
+
+    clean_tag = security.normalize_notify_tag(notify_tag)
+    clean_note = security.normalize_note(note)
+    clean_lock = security.normalize_resource_lock(resource_lock)
+
+    ncfg = notify.get_gmail_config()
+    recipient_email, recipient_alias = "", ""
+    if (notify_gmail and ncfg.get("enabled", False)) or (notify_to and notify_to.strip()):
+        recipient_email, recipient_alias = notify.resolve_gmail_recipient(notify_to)
 
     max_conc = int(security.RUNTIME_CONFIG.get("max_concurrent_jobs", 5))
     if _count_running_jobs() >= max_conc:
@@ -223,10 +295,31 @@ def run_command(
     runtime_limit = max(sync_wait, min(int(max_runtime_sec), max_allowed_runtime))
 
     job_id = f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    if clean_lock:
+        security.acquire_resource_lock(
+            clean_lock,
+            owner_kind="job",
+            owner_id=job_id,
+            notify_tag=clean_tag,
+        )
+
     job_dir = JOBS_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     stdout_path = job_dir / "stdout.log"
     stderr_path = job_dir / "stderr.log"
+
+    child_env = os.environ.copy()
+    child_env["WSLDESK_NOTIFY_CLI"] = str((security.BASE_DIR / "notify.py").resolve())
+    child_env["WSLDESK_JOB_ID"] = job_id
+    child_env.pop("WSLDESK_TASK_ID", None)
+    if recipient_alias or recipient_email:
+        child_env["WSLDESK_NOTIFY_TO"] = recipient_alias or recipient_email
+    else:
+        child_env.pop("WSLDESK_NOTIFY_TO", None)
+    if clean_tag:
+        child_env["WSLDESK_NOTIFY_TAG"] = clean_tag
+    else:
+        child_env.pop("WSLDESK_NOTIFY_TAG", None)
 
     stdout_f = stdout_path.open("wb")
     stderr_f = stderr_path.open("wb")
@@ -235,6 +328,7 @@ def run_command(
             proc = subprocess.Popen(
                 validated,
                 cwd=str(work_dir),
+                env=child_env,
                 shell=False,
                 stdin=subprocess.DEVNULL,
                 stdout=stdout_f,
@@ -245,6 +339,7 @@ def run_command(
             proc = subprocess.Popen(
                 validated,
                 cwd=str(work_dir),
+                env=child_env,
                 shell=True,
                 executable="/bin/bash",
                 stdin=subprocess.DEVNULL,
@@ -252,6 +347,10 @@ def run_command(
                 stderr=stderr_f,
                 start_new_session=True,
             )
+    except Exception:
+        if clean_lock:
+            security.release_resource_lock(clean_lock, job_id)
+        raise
     finally:
         stdout_f.close()
         stderr_f.close()
@@ -271,6 +370,12 @@ def run_command(
         "returncode": None,
         "max_runtime_sec": runtime_limit,
         "promoted_to_background": False,
+        "notify_gmail": bool(notify_gmail),
+        "notify_tag": clean_tag,
+        "recipient": recipient_email,
+        "recipient_alias": recipient_alias,
+        "note": clean_note,
+        "resource_lock": clean_lock,
     }
     security.write_json_atomic(job_dir / "meta.json", meta)
 
@@ -325,14 +430,33 @@ def run_command(
             parts.append("\n(无输出)")
         return security.truncate("\n".join(parts))
 
+    prefix = str(ncfg.get("subject_prefix") or "[WslDesk-Done]").strip()
+    subject_tag = f"{prefix}[{clean_tag}]" if clean_tag else prefix
+    rec_label = f"{recipient_alias} ({recipient_email})" if recipient_alias else (recipient_email or "未配置")
+    gmail_note = (
+        f"开启（结束后发送至 {rec_label}，主题前缀 {subject_tag}）"
+        if (notify_gmail and ncfg.get("enabled", False))
+        else "未开启"
+    )
     parts = [
         f"命令已转入后台运行（超过同步等待 {sync_wait}s，未中断）:",
         f"- job_id: {job_id}",
         f"- status: running | pid: {meta['pid']} | max_runtime_sec: {runtime_limit}s",
-        f"- cwd: {work_dir}",
-        f"- command: {meta['command']}",
-        f"- next_stdout_offset: {out_next} (total={out_total}) | next_stderr_offset: {err_next} (total={err_total})",
     ]
+    if clean_tag:
+        parts.append(f"- notify_tag: {clean_tag}")
+    if clean_lock:
+        parts.append(f"- resource_lock: {clean_lock}")
+    if clean_note:
+        parts.append(f"- note: {clean_note[:160]}")
+    parts.extend(
+        [
+            f"- Gmail 提醒: {gmail_note}",
+            f"- cwd: {work_dir}",
+            f"- command: {meta['command']}",
+            f"- next_stdout_offset: {out_next} (total={out_total}) | next_stderr_offset: {err_next} (total={err_total})",
+        ]
+    )
     if out_text:
         parts.append(f"\n[已捕获 STDOUT]\n{out_text.rstrip()}")
     if err_text:
@@ -386,14 +510,26 @@ def observe_job(
     err_text, err_next, err_total = _read_log_chunk(stderr_path, se, chunk_limit)
 
     dur_str = security.format_duration(meta.get("duration_sec"))
+    tag = str(meta.get("notify_tag") or "").strip()
+    tag_seg = f" | notify_tag: {tag}" if tag else ""
+    lock_name = str(meta.get("resource_lock") or "").strip()
+    lock_seg = f" | lock: {lock_name}" if lock_name else ""
     lines = [
-        f"job_id: {meta['job_id']}",
+        f"job_id: {meta['job_id']}{tag_seg}{lock_seg}",
         f"status: {meta['status']} | returncode: {meta.get('returncode')} | pid: {meta.get('pid')} | duration: {dur_str}",
         f"cwd: {meta['cwd']} | command: {meta['command']}",
         f"created_at: {meta['created_at']} | finished_at: {meta.get('finished_at') or '(进行中)'}",
         f"stdout_offset: {so} -> {out_next} (total={out_total}, eof={out_next >= out_total})",
         f"stderr_offset: {se} -> {err_next} (total={err_total}, eof={err_next >= err_total})",
     ]
+    rec = str(meta.get("recipient") or "").strip()
+    rec_alias = str(meta.get("recipient_alias") or "").strip()
+    if rec:
+        lines.append(f"recipient: {f'{rec_alias} ({rec})' if rec_alias else rec}")
+    if meta.get("note"):
+        lines.append(f"note: {meta['note']}")
+    if "gmail_notify_detail" in meta:
+        lines.append(f"Gmail 提醒: {'已发送' if meta.get('gmail_notified') else '未发送'} ({meta['gmail_notify_detail']})")
     if out_text:
         lines.append(f"\n[STDOUT 增量]\n{out_text.rstrip()}")
     if err_text:
@@ -407,12 +543,14 @@ def observe_job(
     return security.truncate("\n".join(lines))
 
 
-def list_jobs(limit: int = 20, status: str = "all") -> str:
-    """列出最近的普通命令 Job（按时间倒序）。"""
+def list_jobs(limit: int = 20, status: str = "all", notify_tag: str = "", notify_to: str = "") -> str:
+    """列出最近的普通命令 Job（按时间倒序，支持按 status / notify_tag / notify_to 筛选）。"""
     if not JOBS_DIR.exists():
         return "暂无普通命令 Job 记录。"
     limit = max(1, min(int(limit), 50))
     status_filter = (status or "all").strip().lower()
+    tag_filter = (notify_tag or "").strip().lower()
+    to_filter = (notify_to or "").strip().lower()
     job_dirs = sorted((p for p in JOBS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
     if not job_dirs:
         return "暂无普通命令 Job 记录。"
@@ -422,22 +560,32 @@ def list_jobs(limit: int = 20, status: str = "all") -> str:
         try:
             meta = _refresh_job_meta(jdir)
         except Exception as exc:
-            if status_filter == "all":
+            if status_filter == "all" and not tag_filter and not to_filter:
                 rows.append(f"- {jdir.name}: 读取失败 ({exc})")
             continue
         if status_filter != "all" and str(meta.get("status", "")).lower() != status_filter:
             continue
-        cmd_preview = str(meta.get("command", ""))[:90]
+        cur_tag = str(meta.get("notify_tag") or "").strip()
+        if tag_filter and cur_tag.lower() != tag_filter:
+            continue
+        cur_alias = str(meta.get("recipient_alias") or "").strip()
+        cur_rec = str(meta.get("recipient") or "").strip()
+        if to_filter and to_filter not in (cur_alias.lower(), cur_rec.lower()):
+            continue
+        cmd_preview = str(meta.get("note") or meta.get("command", ""))[:80]
         dur_str = security.format_duration(meta.get("duration_sec"))
+        tag_disp = cur_tag or "-"
+        to_disp = cur_alias or cur_rec or "-"
+        lock_disp = f" | lock={meta['resource_lock']}" if meta.get("resource_lock") else ""
         rows.append(
             f"- {meta['job_id']} | {meta['status']} | rc={meta.get('returncode')} | {dur_str} | "
-            f"cwd={meta['cwd']} | {cmd_preview}"
+            f"tag={tag_disp} | to={to_disp}{lock_disp} | {cmd_preview}"
         )
         if len(rows) >= limit:
             break
 
     if not rows:
-        return f"未找到状态为 '{status_filter}' 的 Job 记录。"
+        return f"未找到符合条件的 Job 记录（status={status_filter}, notify_tag={notify_tag or '*'}, notify_to={notify_to or '*'}）。"
     return security.truncate(f"共展示 {len(rows)} 条 Job 记录（筛选: {status_filter}）：\n" + "\n".join(rows))
 
 
@@ -472,7 +620,7 @@ def stop_job(job_id: str) -> str:
             )
             JOB_EVENTS.pop(clean_id, None)
         if newly_finalized:
-            notify.notify_job_finished(meta, promoted_to_background=was_promoted)
+            _dispatch_job_notification(clean_id, job_dir, meta, promoted_to_background=was_promoted)
         return f"已终止 Job {clean_id} 及其进程组。"
 
     # 非内存托管（已结束，或服务重启后的遗留运行中进程）：在锁外调用 _refresh_job_meta，避免死锁
@@ -487,7 +635,7 @@ def stop_job(job_id: str) -> str:
             clean_id, job_dir, None, forced_status="stopped"
         )
     if newly_finalized:
-        notify.notify_job_finished(meta, promoted_to_background=was_promoted)
+        _dispatch_job_notification(clean_id, job_dir, meta, promoted_to_background=was_promoted)
     return f"已终止 Job {clean_id} 及其进程组（按记录 PID={pgid} 清理）。"
 
 

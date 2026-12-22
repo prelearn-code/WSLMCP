@@ -779,11 +779,52 @@ def _finalize_task_locked(
         security.write_json_atomic(meta_path, meta)
         newly_finalized = True
 
+    lock_name = str(meta.get("resource_lock") or "")
+    if lock_name and (newly_finalized or meta.get("status") != "running"):
+        security.release_resource_lock(lock_name, task_id)
+
     ev = AGENT_EVENTS.get(task_id)
     if ev is not None:
         ev.set()
 
     return meta, parsed, newly_finalized
+
+
+def _make_agent_gmail_callback(task_dir: Path):
+    def _on_done(ok: bool, detail: str) -> None:
+        meta_path = task_dir / "meta.json"
+        with AGENT_LOCK:
+            if not meta_path.is_file():
+                return
+            try:
+                cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                cur["gmail_notified"] = ok
+                cur["gmail_notify_detail"] = detail
+                security.write_json_atomic(meta_path, cur)
+            except OSError:
+                pass
+    return _on_done
+
+
+def _dispatch_agent_notification(task_dir: Path, meta: dict[str, Any], parsed: dict[str, Any]) -> None:
+    git_summary = _get_git_status_summary(str(meta.get("cwd", "")))
+    dispatched, reason = notify.notify_agent_finished(
+        meta,
+        parsed=parsed,
+        git_summary=git_summary,
+        on_done=_make_agent_gmail_callback(task_dir),
+    )
+    if not dispatched:
+        meta_path = task_dir / "meta.json"
+        with AGENT_LOCK:
+            if meta_path.is_file():
+                try:
+                    cur = json.loads(meta_path.read_text(encoding="utf-8"))
+                    cur["gmail_notified"] = False
+                    cur["gmail_notify_detail"] = reason
+                    security.write_json_atomic(meta_path, cur)
+                except OSError:
+                    pass
 
 
 def _watch_agent(task_id: str, proc: subprocess.Popen[Any], task_dir: Path) -> None:
@@ -798,7 +839,7 @@ def _watch_agent(task_id: str, proc: subprocess.Popen[Any], task_dir: Path) -> N
         AGENT_EVENTS.pop(task_id, None)
 
     if newly_finalized:
-        notify.notify_agent_finished(meta, parsed=parsed)
+        _dispatch_agent_notification(task_dir, meta, parsed)
 
 
 def _on_agent_timeout(task_id: str) -> None:
@@ -825,7 +866,7 @@ def _on_agent_timeout(task_id: str) -> None:
         )
         AGENT_EVENTS.pop(task_id, None)
     if newly_finalized:
-        notify.notify_agent_finished(meta, parsed=parsed)
+        _dispatch_agent_notification(task_dir, meta, parsed)
 
 
 def _refresh_task_meta(task_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -874,7 +915,7 @@ def _refresh_task_meta(task_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
             result = (meta, parsed)
 
     if notify_payload is not None:
-        notify.notify_agent_finished(notify_payload[0], parsed=notify_payload[1])
+        _dispatch_agent_notification(task_dir, notify_payload[0], notify_payload[1])
     return result
 
 
@@ -948,6 +989,35 @@ def get_agent_info() -> str:
     return security.truncate("\n".join(lines))
 
 
+def _build_stage_notify_instruction(recipient_target: str = "", notify_tag: str = "") -> str:
+    """生成附加到 Agent prompt 末尾的阶段汇报指令（显式参数，不依赖子 shell 环境变量继承）。"""
+    notify_cli = str((security.BASE_DIR / "notify.py").resolve())
+    args = [f"python3 {notify_cli}"]
+    if recipient_target:
+        args.append(f"--to {recipient_target}")
+    if notify_tag:
+        args.append(f"--tag {notify_tag}")
+    args.extend(
+        [
+            '--stage "<阶段名>"',
+            "--status progress",
+            '-s "<简短结果>"',
+            '--note "中途阶段进度播报，主任务仍在后台继续运行，仅汇报进度勿重复派发"',
+            '-b "<关键指标、输出文件或阻塞原因>"',
+        ]
+    )
+    cmd_line = " ".join(args)
+    return (
+        "【中途阶段汇报要求（由 WslDesk stage_notify 自动附加）】\n"
+        "每完成一个关键阶段，或遇到严重异常阻塞时，立即执行以下命令向我发送阶段进度邮件，然后继续执行后续阶段：\n"
+        f"{cmd_line}\n"
+        "约束：\n"
+        "1. 严禁读取、修改或打印 WLSDesk/config.json（notify.py 会自动复用白名单与代理）。\n"
+        "2. 仅在关键阶段节点或遇阻时发送，避免刷屏。\n"
+        "3. 全任务最终结束时无需再手动调用 notify.py，WslDesk 会自动发送最终完成总结邮件。"
+    )
+
+
 def start_agent_task(
     agent: str,
     prompt: str,
@@ -961,6 +1031,12 @@ def start_agent_task(
     sandbox: bool = False,
     disable_slash_commands: bool = False,
     json_schema: str = "",
+    notify_gmail: bool = True,
+    notify_to: str = "",
+    notify_tag: str = "",
+    note: str = "",
+    resource_lock: str = "",
+    stage_notify: bool = False,
 ) -> str:
     agent_norm = (agent or "").strip().lower()
     if agent_norm not in ("agy", "codex"):
@@ -972,6 +1048,15 @@ def start_agent_task(
         raise ValueError("mode 仅支持 'auto'、'edit' 或 'readonly'。")
     if json_schema and json_schema.strip() and agent_norm != "agy":
         raise ValueError("json_schema 目前仅支持 agy。")
+
+    clean_tag = security.normalize_notify_tag(notify_tag)
+    clean_note = security.normalize_note(note)
+    clean_lock = security.normalize_resource_lock(resource_lock)
+
+    ncfg = notify.get_gmail_config()
+    recipient_email, recipient_alias = "", ""
+    if ((notify_gmail or stage_notify) and ncfg.get("enabled", False)) or (notify_to and notify_to.strip()):
+        recipient_email, recipient_alias = notify.resolve_gmail_recipient(notify_to)
 
     schema_mode, schema_payload = _prepare_agy_json_schema(json_schema) if agent_norm == "agy" else ("", "")
 
@@ -990,14 +1075,29 @@ def start_agent_task(
     bin_path = _find_agent_binary(agent_norm)
 
     task_id = f"{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
+    if clean_lock:
+        security.acquire_resource_lock(
+            clean_lock,
+            owner_kind=f"agent:{agent_norm}",
+            owner_id=task_id,
+            notify_tag=clean_tag,
+        )
+
     task_dir = AGENT_TASKS_DIR / task_id
     task_dir.mkdir(parents=True, exist_ok=True)
+
+    effective_prompt = prompt
+    if stage_notify:
+        recipient_target = recipient_alias or recipient_email
+        effective_prompt = (
+            prompt.rstrip() + "\n\n" + _build_stage_notify_instruction(recipient_target, clean_tag)
+        )
 
     last_msg_path = task_dir / "last_message.txt"
     stdout_path = task_dir / "stdout.log"
     stderr_path = task_dir / "stderr.log"
     prompt_path = task_dir / "prompt.txt"
-    prompt_path.write_text(prompt, encoding="utf-8")
+    prompt_path.write_text(effective_prompt, encoding="utf-8")
 
     json_schema_arg = ""
     if schema_mode == "inline":
@@ -1014,7 +1114,7 @@ def start_agent_task(
     argv, use_stdin = _build_agent_command(
         agent=agent_norm,
         bin_path=bin_path,
-        prompt=prompt,
+        prompt=effective_prompt,
         prompt_path=prompt_path,
         work_dir=work_dir,
         extra_dirs=extra_dirs,
@@ -1029,6 +1129,19 @@ def start_agent_task(
         json_schema=json_schema_arg,
     )
 
+    child_env = os.environ.copy()
+    child_env["WSLDESK_NOTIFY_CLI"] = str((security.BASE_DIR / "notify.py").resolve())
+    child_env["WSLDESK_TASK_ID"] = task_id
+    child_env.pop("WSLDESK_JOB_ID", None)
+    if recipient_alias or recipient_email:
+        child_env["WSLDESK_NOTIFY_TO"] = recipient_alias or recipient_email
+    else:
+        child_env.pop("WSLDESK_NOTIFY_TO", None)
+    if clean_tag:
+        child_env["WSLDESK_NOTIFY_TAG"] = clean_tag
+    else:
+        child_env.pop("WSLDESK_NOTIFY_TAG", None)
+
     stdout_f = stdout_path.open("w", encoding="utf-8")
     stderr_f = stderr_path.open("w", encoding="utf-8")
     stdin_f = prompt_path.open("rb") if use_stdin else None
@@ -1036,11 +1149,16 @@ def start_agent_task(
         proc = subprocess.Popen(
             argv,
             cwd=str(work_dir),
+            env=child_env,
             stdin=stdin_f if stdin_f is not None else subprocess.DEVNULL,
             stdout=stdout_f,
             stderr=stderr_f,
             start_new_session=True,
         )
+    except Exception:
+        if clean_lock:
+            security.release_resource_lock(clean_lock, task_id)
+        raise
     finally:
         stdout_f.close()
         stderr_f.close()
@@ -1071,6 +1189,13 @@ def start_agent_task(
         "sandbox": bool(sandbox) if agent_norm == "agy" else False,
         "disable_slash_commands": bool(disable_slash_commands) if agent_norm == "agy" else False,
         "json_schema": bool(json_schema_arg),
+        "notify_gmail": bool(notify_gmail),
+        "stage_notify": bool(stage_notify),
+        "notify_tag": clean_tag,
+        "recipient": recipient_email,
+        "recipient_alias": recipient_alias,
+        "note": clean_note,
+        "resource_lock": clean_lock,
     }
     security.write_json_atomic(task_dir / "meta.json", meta)
 
@@ -1112,6 +1237,31 @@ def start_agent_task(
             quota_lines.append(f"- 当前配额: {quota_summary}")
         quota_lines.extend(quota_warnings)
 
+    prefix = str(ncfg.get("subject_prefix") or "[WslDesk-Done]").strip()
+    subject_tag = f"{prefix}[{clean_tag}]" if clean_tag else prefix
+    rec_label = f"{recipient_alias} ({recipient_email})" if recipient_alias else (recipient_email or "未配置")
+    gmail_note = (
+        f"开启（结束后发送至 {rec_label}，主题前缀 {subject_tag}）"
+        if (notify_gmail and ncfg.get("enabled", False))
+        else "未开启"
+    )
+    extra_notify_lines: list[str] = []
+    if clean_tag:
+        extra_notify_lines.append(f"- notify_tag: {clean_tag}")
+    if clean_lock:
+        extra_notify_lines.append(f"- resource_lock: {clean_lock}")
+    if clean_note:
+        extra_notify_lines.append(f"- note: {clean_note[:160]}")
+    extra_notify_lines.append(f"- Gmail 提醒: {gmail_note}")
+    if stage_notify:
+        extra_notify_lines.append("- 阶段汇报 (stage_notify): 开启（已自动向 Agent 注入 notify.py 阶段播报指令）")
+        if not ncfg.get("enabled", False):
+            extra_notify_lines.append("⚠️ 注意: config.json 未开启 gmail_notify，阶段汇报命令将无法实际发信。")
+        if mode_norm != "auto":
+            extra_notify_lines.append(f"⚠️ 注意: 当前 mode={mode_norm}，Agent 可能无法自主执行 notify.py 发信（建议使用 mode='auto'）。")
+        if agent_norm == "agy" and sandbox:
+            extra_notify_lines.append("⚠️ 注意: 当前启用了 sandbox=True，agy 终端可能无法联网调用 notify.py 发信。")
+    extra_notify_block = "\n" + "\n".join(extra_notify_lines)
     quota_block = ("\n" + "\n".join(quota_lines)) if quota_lines else ""
     return (
         f"已启动后台任务:\n"
@@ -1120,6 +1270,7 @@ def start_agent_task(
         f"- cwd: {work_dir}\n"
         f"- mode: {mode_norm} | model: {meta['model']}\n"
         f"- 续聊 session_id: {meta['session_id'] or '(待生成，完成后通过 get_agent_task 获取)'}"
+        f"{extra_notify_block}"
         f"{quota_block}\n"
         f"\n请稍后调用 get_agent_task(task_id='{task_id}', wait_sec=20) 查看执行进度与结果。"
     )
@@ -1146,13 +1297,25 @@ def get_agent_task(task_id: str, tail_lines: int = 80, wait_sec: int = 0) -> str
                 break
 
     dur_str = security.format_duration(meta.get("duration_sec"))
+    tag = str(meta.get("notify_tag") or "").strip()
+    tag_seg = f" | notify_tag: {tag}" if tag else ""
+    lock_name = str(meta.get("resource_lock") or "").strip()
+    lock_seg = f" | lock: {lock_name}" if lock_name else ""
     lines = [
-        f"task_id: {meta['task_id']}",
+        f"task_id: {meta['task_id']}{tag_seg}{lock_seg}",
         f"agent: {meta['agent']} | status: {meta['status']} | returncode: {meta.get('returncode')} | duration: {dur_str}",
         f"cwd: {meta['cwd']} | mode: {meta['mode']} | model: {meta['model']}",
         f"created_at: {meta['created_at']} | finished_at: {meta.get('finished_at') or '(进行中)'}",
         f"session_id: {meta.get('session_id') or '(暂未产出)'}",
     ]
+    rec = str(meta.get("recipient") or "").strip()
+    rec_alias = str(meta.get("recipient_alias") or "").strip()
+    if rec:
+        lines.append(f"recipient: {f'{rec_alias} ({rec})' if rec_alias else rec}")
+    if meta.get("note"):
+        lines.append(f"note: {meta['note']}")
+    if "gmail_notify_detail" in meta:
+        lines.append(f"Gmail 提醒: {'已发送' if meta.get('gmail_notified') else '未发送'} ({meta['gmail_notify_detail']})")
     usage_line = _format_usage_line(parsed.get("usage") or {}, parsed.get("num_turns"))
     if usage_line:
         lines.append(f"usage: {usage_line}")
@@ -1186,27 +1349,49 @@ def get_agent_task(task_id: str, tail_lines: int = 80, wait_sec: int = 0) -> str
     return security.truncate("\n".join(lines))
 
 
-def list_agent_tasks(limit: int = 20) -> str:
+def list_agent_tasks(limit: int = 20, status: str = "all", notify_tag: str = "", notify_to: str = "") -> str:
     if not AGENT_TASKS_DIR.exists():
         return "暂无 Agent 任务记录。"
     limit = max(1, min(limit, 50))
+    status_filter = (status or "all").strip().lower()
+    tag_filter = (notify_tag or "").strip().lower()
+    to_filter = (notify_to or "").strip().lower()
     task_dirs = sorted((p for p in AGENT_TASKS_DIR.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
     if not task_dirs:
         return "暂无 Agent 任务记录。"
 
-    lines = [f"共 {len(task_dirs)} 条记录（展示最近 {min(limit, len(task_dirs))} 条）："]
-    for tdir in task_dirs[:limit]:
+    rows: list[str] = []
+    for tdir in task_dirs:
         try:
             meta, _ = _refresh_task_meta(tdir)
         except Exception as exc:
-            lines.append(f"- {tdir.name}: 读取失败 ({exc})")
+            if status_filter == "all" and not tag_filter and not to_filter:
+                rows.append(f"- {tdir.name}: 读取失败 ({exc})")
+            continue
+        if status_filter != "all" and str(meta.get("status", "")).lower() != status_filter:
+            continue
+        cur_tag = str(meta.get("notify_tag") or "").strip()
+        if tag_filter and cur_tag.lower() != tag_filter:
+            continue
+        cur_alias = str(meta.get("recipient_alias") or "").strip()
+        cur_rec = str(meta.get("recipient") or "").strip()
+        if to_filter and to_filter not in (cur_alias.lower(), cur_rec.lower()):
             continue
         dur_str = security.format_duration(meta.get("duration_sec"))
-        lines.append(
+        tag_disp = cur_tag or "-"
+        to_disp = cur_alias or cur_rec or "-"
+        lock_disp = f" | lock={meta['resource_lock']}" if meta.get("resource_lock") else ""
+        preview = str(meta.get("note") or meta.get("prompt_preview") or "").replace("\n", " ")[:90]
+        rows.append(
             f"- {meta['task_id']} | {meta['agent']} | {meta['status']} | {dur_str} | "
-            f"session={meta.get('session_id') or '-'} | cwd={meta['cwd']} | {meta['prompt_preview']}"
+            f"session={meta.get('session_id') or '-'} | tag={tag_disp} | to={to_disp}{lock_disp} | {preview}"
         )
-    return security.truncate("\n".join(lines))
+        if len(rows) >= limit:
+            break
+
+    if not rows:
+        return f"未找到符合条件的 Agent 任务（status={status_filter}, notify_tag={notify_tag or '*'}, notify_to={notify_to or '*'}）。"
+    return security.truncate(f"共 {len(task_dirs)} 条记录（展示 {len(rows)} 条）：\n" + "\n".join(rows))
 
 
 def stop_agent_task(task_id: str) -> str:
@@ -1240,7 +1425,7 @@ def stop_agent_task(task_id: str) -> str:
             )
             AGENT_EVENTS.pop(clean_id, None)
         if newly_finalized:
-            notify.notify_agent_finished(meta, parsed=parsed)
+            _dispatch_agent_notification(task_dir, meta, parsed)
         return f"已终止任务 {clean_id} 及其进程组。"
 
     # 非内存托管（已结束，或服务重启后的遗留运行中进程）：锁外调用 _refresh_task_meta，避免死锁
@@ -1255,7 +1440,7 @@ def stop_agent_task(task_id: str) -> str:
             clean_id, task_dir, None, forced_status="stopped"
         )
     if newly_finalized:
-        notify.notify_agent_finished(meta, parsed=parsed)
+        _dispatch_agent_notification(task_dir, meta, parsed)
     return f"已终止任务 {clean_id} 及其进程组（按记录 PID={pgid} 清理）。"
 
 

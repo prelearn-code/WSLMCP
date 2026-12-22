@@ -46,14 +46,25 @@
   "max_concurrent_agents": 3,
   "search_timeout_sec": 12,
   "agent_binaries": {},
-  "notify": {
+  "gmail_notify": {
     "enabled": false,
-    "provider": "telegram",
-    "url": "",
-    "telegram_bot_token": "",
-    "telegram_chat_id": "",
     "min_job_duration_sec": 30,
     "min_agent_duration_sec": 0,
-    "notify_on_stop": false
+    "notify_on_failure": true,
+    "notify_on_stop": false,
+    "proxy": "auto",
+    "timeout_sec": 20,
+    "retry_count": 3,
+    "retry_delay_sec": 3,
+    "smtp_host": "smtp.gmail.com",
+    "smtp_port": 465,
+    "sender": "your_name@gmail.com",
+    "app_password": "xxxx xxxx xxxx xxxx",
+    "recipient": "your_name@gmail.com",
+    "recipients": {
+      "main": "your_name@gmail.com",
+      "alt": "another_account@gmail.com"
+    },
+    "subject_prefix": "[WslDesk-Done]"
   }
 }

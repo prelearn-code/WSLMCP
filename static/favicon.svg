@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="wslBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F26A36"/>
+      <stop offset="48%" stop-color="#E95420"/>
+      <stop offset="100%" stop-color="#77216F"/>
+    </linearGradient>
+    <linearGradient id="wslSheen" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="wslShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="2" flood-color="#370A2D" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+  <rect x="5" y="5" width="118" height="118" rx="27" fill="url(#wslBg)"/>
+  <ellipse cx="64" cy="18" rx="60" ry="38" fill="url(#wslSheen)" clip-path="inset(0 round 27px)"/>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="1.5"/>
+  <g filter="url(#wslShadow)">
+    <polyline points="35,44.5 60.5,64 35,83.5" fill="none" stroke="#FFFFFF" stroke-width="11.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <line x1="67" y1="83.5" x2="94" y2="83.5" stroke="#FFDDC6" stroke-width="11.5" stroke-linecap="round"/>
+  </g>
+</svg>

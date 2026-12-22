@@ -7,10 +7,12 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import secrets
 import shlex
 import signal
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -81,15 +83,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "agy_quota_warn_pct": 15,
     "search_timeout_sec": 12,
     "agent_binaries": {},
-    "notify": {
+    "gmail_notify": {
         "enabled": False,
-        "provider": "telegram",
-        "url": "",
-        "telegram_bot_token": "",
-        "telegram_chat_id": "",
         "min_job_duration_sec": 30,
         "min_agent_duration_sec": 0,
+        "notify_on_failure": True,
         "notify_on_stop": False,
+        "proxy": "auto",
+        "timeout_sec": 20,
+        "retry_count": 3,
+        "retry_delay_sec": 3,
+        "smtp_host": "smtp.gmail.com",
+        "smtp_port": 465,
+        "sender": "",
+        "app_password": "",
+        "recipient": "",
+        "recipients": {},
+        "subject_prefix": "[WslDesk-Done]",
     },
     "excluded_dirs": [
         ".git",
@@ -169,11 +179,11 @@ def load_config(config_path: Path) -> dict[str, Any]:
 
     cfg = {**DEFAULT_CONFIG, **user_cfg}
 
-    # 合并嵌套配置块（notify / agent_binaries）
-    merged_notify = dict(DEFAULT_CONFIG["notify"])
-    if isinstance(user_cfg.get("notify"), dict):
-        merged_notify.update(user_cfg["notify"])
-    cfg["notify"] = merged_notify
+    # 合并嵌套配置块（gmail_notify / agent_binaries）
+    merged_gmail = dict(DEFAULT_CONFIG["gmail_notify"])
+    if isinstance(user_cfg.get("gmail_notify"), dict):
+        merged_gmail.update(user_cfg["gmail_notify"])
+    cfg["gmail_notify"] = merged_gmail
 
     merged_bins = dict(DEFAULT_CONFIG["agent_binaries"])
     if isinstance(user_cfg.get("agent_binaries"), dict):
@@ -470,3 +480,59 @@ def kill_process_group(pgid: int, grace_sec: float = 2.0) -> None:
         os.killpg(pgid, signal.SIGKILL)
     except OSError:
         pass
+
+
+_RESOURCE_LOCKS: dict[str, dict[str, Any]] = {}
+_RESOURCE_LOCK_GUARD = threading.Lock()
+
+
+def normalize_notify_tag(raw: str) -> str:
+    return re.sub(r"[\r\n\[\]\"']+", "", (raw or "").strip())[:40].strip()
+
+
+def normalize_note(raw: str) -> str:
+    return (raw or "").strip()[:1000]
+
+
+def normalize_resource_lock(raw: str) -> str:
+    return re.sub(r"[\r\n]+", "", (raw or "").strip())[:80].strip()
+
+
+def acquire_resource_lock(
+    lock_name: str,
+    *,
+    owner_kind: str,
+    owner_id: str,
+    notify_tag: str = "",
+    started_mono: float | None = None,
+) -> None:
+    """获取跨 Job/Agent 共享的轻量互斥锁；被占用时抛出 RuntimeError。"""
+    clean = normalize_resource_lock(lock_name)
+    if not clean:
+        return
+    with _RESOURCE_LOCK_GUARD:
+        holder = _RESOURCE_LOCKS.get(clean)
+        if holder is not None and holder.get("owner_id") != owner_id:
+            elapsed = round(max(0.0, time.monotonic() - float(holder.get("started_mono", time.monotonic()))), 1)
+            tag_str = holder.get("notify_tag") or "-"
+            raise RuntimeError(
+                f"资源锁 '{clean}' 已被运行中任务占用：{holder.get('owner_kind')}={holder.get('owner_id')} "
+                f"| notify_tag={tag_str} | 已耗时={elapsed}s。请等待其结束、终止该任务或更换锁名。"
+            )
+        _RESOURCE_LOCKS[clean] = {
+            "owner_kind": owner_kind,
+            "owner_id": owner_id,
+            "notify_tag": notify_tag,
+            "started_mono": started_mono if started_mono is not None else time.monotonic(),
+        }
+
+
+def release_resource_lock(lock_name: str, owner_id: str) -> None:
+    """释放由 owner_id 持有的互斥锁。"""
+    clean = normalize_resource_lock(lock_name)
+    if not clean:
+        return
+    with _RESOURCE_LOCK_GUARD:
+        holder = _RESOURCE_LOCKS.get(clean)
+        if holder is not None and holder.get("owner_id") == owner_id:
+            _RESOURCE_LOCKS.pop(clean, None)

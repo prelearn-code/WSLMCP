@@ -12,6 +12,7 @@ import threading
 import time
 from pathlib import Path
 
+import notify
 import security
 
 
@@ -43,6 +44,22 @@ def list_allowed_roots() -> str:
     for root in security.ALLOWED_ROOTS:
         status = "可用" if root.exists() else "目录不存在"
         lines.append(f"- {root} ({status})")
+    ncfg = notify.get_gmail_config()
+    aliases, _ = notify.get_allowed_recipients()
+    if ncfg.get("enabled"):
+        alias_str = ", ".join(sorted(aliases.keys())) if aliases else "(默认收件人)"
+        fail_note = "失败必发" if ncfg.get("notify_on_failure", True) else "仅达阈值发"
+        proxy_label = notify.redact_proxy_label(notify.resolve_smtp_proxy(ncfg.get("proxy", "auto")))
+        lines.append(
+            f"Gmail 提醒: 开启 ({fail_note}，Job >= {int(ncfg.get('min_job_duration_sec', 30))}s / "
+            f"Agent >= {int(ncfg.get('min_agent_duration_sec', 0))}s | 代理: {proxy_label}) | 可用收件别名: {alias_str}"
+        )
+        lines.append(
+            "主动发信/测试唤醒: 请直接调用 send_gmail_notify 工具（无需写临时脚本或空转等待）；"
+            "本地脚本/Agent 可运行 python3 /home/zsw/env/WLSDesk/notify.py --to <别名> --tag <标签> -s \"<标题>\""
+        )
+    else:
+        lines.append("Gmail 提醒: 关闭")
     return "\n".join(lines)
 
 

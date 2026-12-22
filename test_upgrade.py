@@ -24,14 +24,32 @@ import server
 
 def main() -> None:
     security.load_config(BASE / "config.json")
-    # 测试期间拦截真实外部通知发送，同时记录触发次数以验证过滤逻辑
+    # 测试期间拦截真实 Gmail 发送，同时记录触发次数与内容以验证路由/过滤逻辑
     captured_notifications: list[dict[str, object]] = []
-    orig_dispatch = notify._dispatch_async
+    orig_dispatch = notify._dispatch_gmail_async
 
-    def _fake_dispatch(text: str, title: str, priority: str = "default", payload_extra=None) -> None:
-        captured_notifications.append({"title": title, "text": text, "priority": priority})
+    def _fake_dispatch(
+        subject: str,
+        body: str,
+        recipient: str,
+        recipient_alias: str,
+        *,
+        meta_note: str = "",
+        on_done=None,
+    ) -> None:
+        captured_notifications.append(
+            {
+                "subject": subject,
+                "body": body,
+                "recipient": recipient,
+                "recipient_alias": recipient_alias,
+                "meta_note": meta_note,
+            }
+        )
+        if on_done is not None:
+            on_done(True, f"mocked send to {recipient}")
 
-    notify._dispatch_async = _fake_dispatch  # type: ignore[assignment]
+    notify._dispatch_gmail_async = _fake_dispatch  # type: ignore[assignment]
 
     assert ".jobs" in security.EXCLUDED_DIRS_LOWER
     assert ".sessions" in security.EXCLUDED_DIRS_LOWER
@@ -62,6 +80,7 @@ def main() -> None:
         "stop_agent_task",
         "save_handoff",
         "load_handoff",
+        "send_gmail_notify",
     }
     missing = expected_tools - tool_names
     assert not missing, f"缺少工具: {missing}"
@@ -81,7 +100,7 @@ def main() -> None:
         "list_agent_tasks",
         "load_handoff",
     }
-    write_tools = {"write_file", "edit_file", "save_handoff"}
+    write_tools = {"write_file", "edit_file", "save_handoff", "send_gmail_notify"}
     exec_tools = {"run_command", "stop_job", "start_agent_task", "stop_agent_task"}
     for tname, tdef in server.mcp._tool_manager._tools.items():
         ann = getattr(tdef, "annotations", None)
@@ -118,9 +137,25 @@ def main() -> None:
         pass
     sf_cfg = files.search_files("config.json", root=str(BASE), max_results=20)
     assert f"{BASE / 'config.json'}" not in sf_cfg, f"search_files 不应暴露 config.json: {sf_cfg}"
-    sc_cfg = files.search_content("telegram_bot_token", root=str(BASE), max_results=20)
+    sc_cfg = files.search_content("app_password", root=str(BASE), max_results=20)
     assert f"{BASE / 'config.json'}" not in sc_cfg, f"search_content 不应命中 config.json: {sc_cfg}"
-    print("[PASS] 3. 命令白名单、Shell 元字符及 WLSDesk/config.json 硬拦截正常")
+    # 校验 Gmail 白名单路由、代理规范化与凭据脱敏
+    assert notify.resolve_gmail_recipient("") == ("uestcprelearn1@gmail.com", "uestcprelearn1")
+    assert notify.resolve_gmail_recipient("zzuprelearn") == ("zzuprelearn@gmail.com", "zzuprelearn")
+    assert notify.resolve_gmail_recipient("abandon.zw@gmail.com") == ("abandon.zw@gmail.com", "abandon")
+    assert notify.resolve_gmail_recipient("uestcprelearn") == ("uestcprelearn@gmail.com", "uestcprelearn")
+    try:
+        notify.resolve_gmail_recipient("hacker@evil.com")
+        raise AssertionError("未登记邮箱应当被拒绝")
+    except PermissionError:
+        pass
+    assert notify.resolve_smtp_proxy("") == ""
+    assert notify.resolve_smtp_proxy("direct") == ""
+    assert notify.resolve_smtp_proxy("http://127.0.0.1:7897") == "http://127.0.0.1:7897"
+    assert notify.redact_proxy_label("http://user:secret@127.0.0.1:7897") == "http://127.0.0.1:7897"
+    roots_view = files.list_allowed_roots()
+    assert "zzuprelearn" in roots_view and "abandon" in roots_view and "Mtvr" not in roots_view
+    print("[PASS] 3. 命令白名单、config.json 硬拦截、Gmail 白名单路由与代理脱敏正常")
 
     # 4. rg 搜索加速与排除目录验证
     t0 = time.monotonic()
@@ -203,12 +238,15 @@ def main() -> None:
         print("[PASS] 7. 短命令同步直出、免刷屏过滤及 stop_job(已结束) 无死锁验证正常")
 
         tmp_script.write_text(
-            "import sys, time\n"
+            "import os, sys, time\n"
             "mode = sys.argv[1]\n"
             "if mode == 'two_step':\n"
             "    print('PART_ONE', flush=True)\n"
             "    time.sleep(2.0)\n"
             "    print('PART_TWO', flush=True)\n"
+            "elif mode == 'show_env':\n"
+            "    for k in ('WSLDESK_NOTIFY_CLI', 'WSLDESK_NOTIFY_TO', 'WSLDESK_NOTIFY_TAG', 'WSLDESK_JOB_ID'):\n"
+            "        print(f'{k}={os.getenv(k, \"\")}', flush=True)\n"
             "else:\n"
             "    time.sleep(30)\n",
             encoding="utf-8",
@@ -221,8 +259,11 @@ def main() -> None:
             cwd=str(BASE),
             sync_wait_sec=1,
             max_runtime_sec=30,
+            notify_to="zzuprelearn",
+            notify_tag="wsl_test_job",
+            note="check PART_TWO output",
         )
-        assert "已转入后台运行" in long_out
+        assert "已转入后台运行" in long_out and "notify_tag: wsl_test_job" in long_out
         m_jid = re.search(r"- job_id: (\S+)", long_out)
         m_off = re.search(r"next_stdout_offset: (\d+)", long_out)
         assert m_jid and m_off, f"未解析到 job_id/offset: {long_out}"
@@ -240,32 +281,47 @@ def main() -> None:
             time.sleep(0.1)
         assert meta1.get("status") == "done", f"Watcher 未自动更新状态: {meta1}"
         assert meta1.get("finished_at") and meta1.get("duration_sec") is not None
-        if security.RUNTIME_CONFIG.get("notify", {}).get("enabled"):
-            assert len(captured_notifications) == before_n + 1, "后台 Job 完成应触发一次通知"
+        if security.RUNTIME_CONFIG.get("gmail_notify", {}).get("enabled"):
+            assert len(captured_notifications) == before_n + 1, f"后台 Job 完成应触发一次 Gmail 通知: {captured_notifications}"
+            last_n = captured_notifications[-1]
+            assert last_n["recipient"] == "zzuprelearn@gmail.com"
+            assert "[wsl_test_job]" in str(last_n["subject"])
+            assert "check PART_TWO output" in str(last_n["body"])
 
         obs_out = jobs.observe_job(jid1, wait_sec=0, stdout_offset=off1)
         assert "status: done" in obs_out and "PART_TWO" in obs_out
         assert "PART_ONE" not in obs_out, "增量读取不应重复返回 PART_ONE"
-        print("[PASS] 8. 长命令自动转后台、Watcher 精准记时、完成通知与增量游标正常")
+        assert "notify_tag: wsl_test_job" in obs_out and "Gmail 提醒: 已发送" in obs_out
+        print("[PASS] 8. 长命令自动转后台、Watcher 精准记时、Gmail 路由/备注通知与增量游标正常")
 
-        # 9. stop_job 进程组终止 + 重复停止无死锁
+        # 9. stop_job 进程组终止 + 跨 Job/Agent resource_lock 互斥 + 重复停止无死锁
         sleep_out = jobs.run_command(
             f"python3 -u {tmp_script.name} sleep",
             cwd=str(BASE),
             sync_wait_sec=1,
             max_runtime_sec=60,
+            resource_lock="gpu:0",
+            notify_tag="lock_owner",
         )
         m_jid2 = re.search(r"- job_id: (\S+)", sleep_out)
         assert m_jid2
         jid2 = m_jid2.group(1)
         created_jobs.append(jid2)
+        try:
+            agents.start_agent_task("codex", "noop", cwd=str(BASE), resource_lock="gpu:0", notify_tag="lock_waiter")
+            raise AssertionError("相同 resource_lock 应当阻止 Agent 并发启动")
+        except RuntimeError as exc:
+            assert "gpu:0" in str(exc) and jid2 in str(exc)
         stop_out = jobs.stop_job(jid2)
         assert "已终止" in stop_out
         obs_stopped = jobs.observe_job(jid2, wait_sec=0)
         assert "status: stopped" in obs_stopped
         stop_again = jobs.stop_job(jid2)
         assert "当前未在运行" in stop_again
-        print("[PASS] 9. stop_job 进程组终止与重复停止无死锁正常")
+        # 锁应已在 stop_job 后自动释放
+        security.acquire_resource_lock("gpu:0", owner_kind="test", owner_id="verify-unlock")
+        security.release_resource_lock("gpu:0", "verify-unlock")
+        print("[PASS] 9. stop_job 进程组终止、跨 Job/Agent resource_lock 互斥与释放正常")
 
         # 10. Agent 任务解析 progress_tail + stop_agent_task(已结束 & 重启后孤儿进程组回退) 无死锁验证
         fake_tid = "_tmp_agent_test_01"
@@ -348,7 +404,9 @@ def main() -> None:
 
         list_out = jobs.list_jobs(limit=10, status="stopped")
         assert jid2 in list_out
-        print("[PASS] 11. list_jobs 列表与状态筛选正常")
+        list_tagged = jobs.list_jobs(limit=10, notify_tag="wsl_test_job", notify_to="zzuprelearn")
+        assert jid1 in list_tagged and jid2 not in list_tagged
+        print("[PASS] 11. list_jobs 列表、状态及 notify_tag/notify_to 筛选正常")
 
         save_out = handoff.save_handoff(
             project=handoff_slug,
@@ -515,8 +573,172 @@ def main() -> None:
                 agents._AGY_QUOTA_CACHE.update(orig_cache)
         print("[PASS] 14. json_schema 安全校验、list_agy_conversations 倒序列表与低配额预警验证正常")
 
+        # 15. notify.py CLI 入口、白名单/敏感文件拦截与子进程环境变量自动注入（零真实发信）
+        s_custom, b_custom = notify.build_custom_email(
+            "冒烟\r\n通过",
+            "acc=0.95",
+            notify_tag="exp_cli",
+            stage="Phase 1",
+            note="请验收指标",
+            recipient="zzuprelearn@gmail.com",
+            recipient_alias="zzuprelearn",
+        )
+        assert s_custom == "[WslDesk-Done][exp_cli] [Phase 1] 冒烟 通过", s_custom
+        assert "\r" not in s_custom and "\n" not in s_custom
+        assert "--- 接力备注 ---" in b_custom and "请验收指标" in b_custom
+
+        # 不重复拼接前缀
+        s_dedup, _ = notify.build_custom_email("[WslDesk-Done] 已完成", notify_tag="exp_dedup")
+        assert s_dedup == "[WslDesk-Done][exp_dedup] 已完成", s_dedup
+
+        notify_cli = str((BASE / "notify.py").resolve())
+        cfg_raw = json.loads((BASE / "config.json").read_text(encoding="utf-8-sig"))
+        app_pwd = str(cfg_raw.get("gmail_notify", {}).get("app_password") or "")
+        sec_path = str(cfg_raw.get("secret_path") or "")
+
+        res_list = subprocess.run(
+            ["/usr/bin/python3", notify_cli, "--list-recipients"],
+            cwd="/tmp",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res_list.returncode == 0, f"--list-recipients 失败: {res_list.stderr}"
+        assert "zzuprelearn" in res_list.stdout and "abandon" in res_list.stdout and "uestcprelearn" in res_list.stdout
+        if app_pwd:
+            assert app_pwd not in res_list.stdout and app_pwd not in res_list.stderr
+        if sec_path:
+            assert sec_path not in res_list.stdout and sec_path not in res_list.stderr
+
+        res_dry = subprocess.run(
+            [
+                "/usr/bin/python3",
+                notify_cli,
+                "--dry-run",
+                "--to",
+                "zzuprelearn",
+                "--tag",
+                "exp_cli",
+                "--stage",
+                "Phase 1",
+                "--subject",
+                "冒烟通过",
+                "--note",
+                "请验收指标",
+                "--body",
+                "acc=0.95",
+            ],
+            cwd="/tmp",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res_dry.returncode == 0, f"--dry-run 失败: {res_dry.stderr}"
+        assert "[WslDesk-Done][exp_cli] [Phase 1] 冒烟通过" in res_dry.stdout
+        assert "zzuprelearn@gmail.com" in res_dry.stdout
+        assert "请验收指标" in res_dry.stdout and "acc=0.95" in res_dry.stdout
+
+        import os as _os
+
+        pipe_env = _os.environ.copy()
+        pipe_env["WSLDESK_NOTIFY_TO"] = "abandon"
+        pipe_env["WSLDESK_NOTIFY_TAG"] = "env_pipe"
+        pipe_env["WSLDESK_JOB_ID"] = "job-demo"
+        res_pipe = subprocess.run(
+            [
+                "/usr/bin/python3",
+                notify_cli,
+                "--dry-run",
+                "--body-file",
+                "-",
+                "--stage",
+                "Epoch 10",
+            ],
+            cwd="/tmp",
+            env=pipe_env,
+            input="loss=0.123\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res_pipe.returncode == 0, f"env+stdin --dry-run 失败: {res_pipe.stderr}"
+        assert "abandon.zw@gmail.com" in res_pipe.stdout
+        assert "[WslDesk-Done][env_pipe]" in res_pipe.stdout
+        assert "job:job-demo" in res_pipe.stdout and "loss=0.123" in res_pipe.stdout
+
+        res_bad_to = subprocess.run(
+            ["/usr/bin/python3", notify_cli, "--to", "hacker@evil.com", "--dry-run"],
+            cwd="/tmp",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res_bad_to.returncode == 2, f"非白名单应当返回 2，实际 {res_bad_to.returncode}"
+        assert "白名单" in res_bad_to.stderr
+
+        res_bad_file = subprocess.run(
+            ["/usr/bin/python3", notify_cli, "--body-file", str(BASE / "config.json"), "--dry-run"],
+            cwd="/tmp",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert res_bad_file.returncode == 2, f"读取 config.json 应当返回 2，实际 {res_bad_file.returncode}"
+
+        # 验证 run_command 子进程环境变量注入
+        env_out = jobs.run_command(
+            f"python3 -u {tmp_script.name} show_env",
+            cwd=str(BASE),
+            sync_wait_sec=5,
+            notify_gmail=False,
+            notify_to="zzuprelearn",
+            notify_tag="env_check",
+        )
+        m_env_jid = re.search(r"job_id: (\S+)", env_out)
+        assert m_env_jid
+        created_jobs.append(m_env_jid.group(1))
+        assert f"WSLDESK_NOTIFY_CLI={notify_cli}" in env_out
+        assert "WSLDESK_NOTIFY_TO=zzuprelearn" in env_out
+        assert "WSLDESK_NOTIFY_TAG=env_check" in env_out
+        assert f"WSLDESK_JOB_ID={m_env_jid.group(1)}" in env_out
+
+        # 验证 MCP 工具 send_gmail_notify（dry-run / 白名单拦截）与 list_allowed_roots 提示
+        mcp_dry = server.send_gmail_notify(
+            "连通性测试",
+            body="ok",
+            notify_to="zzuprelearn",
+            notify_tag="mcp_test",
+            stage="Check",
+            note="直接测试",
+            dry_run=True,
+        )
+        assert "[WslDesk-Done][mcp_test] [Check] 连通性测试" in mcp_dry
+        assert "zzuprelearn@gmail.com" in mcp_dry and "直接测试" in mcp_dry
+        try:
+            server.send_gmail_notify("blocked", notify_to="hacker@evil.com", dry_run=True)
+            raise AssertionError("send_gmail_notify 非白名单应当拒绝")
+        except PermissionError:
+            pass
+        roots_hint = files.list_allowed_roots()
+        assert "send_gmail_notify" in roots_hint and "notify.py" in roots_hint
+        if app_pwd:
+            assert app_pwd not in roots_hint
+
+        # 验证 start_agent_task stage_notify 指令生成与 MCP Schema
+        stage_txt = agents._build_stage_notify_instruction("zzuprelearn", "exp_big01")
+        assert notify_cli in stage_txt and "--to zzuprelearn" in stage_txt and "--tag exp_big01" in stage_txt
+        assert "--status progress" in stage_txt and "config.json" in stage_txt
+        if app_pwd:
+            assert app_pwd not in stage_txt
+        if sec_path:
+            assert sec_path not in stage_txt
+        start_params = server.mcp._tool_manager._tools["start_agent_task"].parameters
+        stage_prop = (start_params.get("properties") or {}).get("stage_notify")
+        assert isinstance(stage_prop, dict) and stage_prop.get("default") is False, start_params
+        print("[PASS] 15. notify.py CLI 入口、send_gmail_notify 工具、stage_notify 注入与白名单拦截正常")
+
     finally:
-        notify._dispatch_async = orig_dispatch  # type: ignore[assignment]
+        notify._dispatch_gmail_async = orig_dispatch  # type: ignore[assignment]
         for p in (tmp_file, tmp_script):
             if p.exists():
                 p.unlink()
